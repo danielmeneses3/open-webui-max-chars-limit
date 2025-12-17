@@ -41,8 +41,9 @@
 		getUserTimezone,
 		getWeekday
 	} from '$lib/utils';
-	import { uploadFile, validateAndAddFile, validateFilesTotal, deleteFileById } from '$lib/apis/files';
+	import { uploadFile } from '$lib/apis/files';
 	import { generateAutoCompletion } from '$lib/apis';
+	import { deleteFileById } from '$lib/apis/files';
 	import { getSessionUser } from '$lib/apis/auths';
 	import { getTools } from '$lib/apis/tools';
 
@@ -569,76 +570,28 @@
 				// During the file upload, file content is automatically extracted.
 				const uploadedFile = await uploadFile(localStorage.token, file, metadata);
 
-			if (uploadedFile) {
-				if (uploadedFile.error) {
-					// Process and translate error message
-					let errorMessage = uploadedFile.error;
-					
-					// Check if it's a character limit error
-					const charLimitMatch = uploadedFile.error.match(/contains\s+([\d,]+)\s+characters.*maximum allowed is\s+([\d,]+)/);
-					const cumulativeLimitMatch = uploadedFile.error.match(/Combined files contain\s+([\d,]+)\s+characters.*maximum allowed is\s+([\d,]+)/);
-					const isCharLimitError = 
-						uploadedFile.error.includes('exceeds maximum character limit') ||
-						uploadedFile.error.includes('maximum allowed is');
-					
-					if (cumulativeLimitMatch) {
-						// Cumulative character limit error (total of all files)
-						const totalChars = cumulativeLimitMatch[1].replace(/,/g, '');
-						const maxChars = cumulativeLimitMatch[2].replace(/,/g, '');
-						errorMessage = $i18n.t('Total file content exceeds maximum character limit. Combined files contain {{totalChars}} characters, but maximum allowed is {{maxChars}} characters.', {
-							totalChars: parseInt(totalChars).toLocaleString(),
-							maxChars: parseInt(maxChars).toLocaleString()
-						});
-					} else if (charLimitMatch) {
-						// Individual file character limit error
-						const charCount = charLimitMatch[1].replace(/,/g, '');
-						const maxChars = charLimitMatch[2].replace(/,/g, '');
-						errorMessage = $i18n.t('File content exceeds maximum character limit. File contains {{charCount}} characters, but maximum allowed is {{maxChars}} characters.', {
-							charCount: parseInt(charCount).toLocaleString(),
-							maxChars: parseInt(maxChars).toLocaleString()
-						});
-					} else if (uploadedFile.error.includes('Timeout reached while detecting encoding')) {
-						errorMessage = $i18n.t('File processing timeout. The file encoding detection took too long. The file may still be usable.');
+				if (uploadedFile) {
+					console.log('File upload completed:', {
+						id: uploadedFile.id,
+						name: fileItem.name,
+						collection: uploadedFile?.meta?.collection_name
+					});
+
+					if (uploadedFile.error) {
+						console.warn('File upload warning:', uploadedFile.error);
+						toast.warning(uploadedFile.error);
 					}
-					
-					// Show error toast with translated message
-					toast.error(errorMessage);
-					
-					if (isCharLimitError) {
-						files = files.filter((item) => item?.itemId !== tempItemId);
-						return null; // Don't proceed with this file
-					} else {
-						const fileIndex = files.findIndex((item) => item?.itemId === tempItemId);
-						if (fileIndex !== -1) {
-							files[fileIndex].status = 'uploaded';
-							files[fileIndex].file = uploadedFile;
-							files[fileIndex].id = uploadedFile.id;
-							files[fileIndex].collection_name =
-								uploadedFile?.meta?.collection_name || uploadedFile?.collection_name;
-							files[fileIndex].url = `${WEBUI_API_BASE_URL}/files/${uploadedFile.id}`;
-							files[fileIndex].error = uploadedFile.error; // Keep the error for display
-							// Trigger reactivity by reassigning
-							files = files;
-						}
-					}
-				} else {
-					// Update file item in place
-					const fileIndex = files.findIndex((item) => item?.itemId === tempItemId);
-					if (fileIndex !== -1) {
-						files[fileIndex].status = 'uploaded';
-						files[fileIndex].file = uploadedFile;
-						files[fileIndex].id = uploadedFile.id;
-						files[fileIndex].collection_name =
-							uploadedFile?.meta?.collection_name || uploadedFile?.collection_name;
-						files[fileIndex].url = `${WEBUI_API_BASE_URL}/files/${uploadedFile.id}`;
-						files[fileIndex].error = ''; // Clear any previous error
-						// Trigger reactivity by reassigning
-						files = files;
-					}
-				}
+
+					fileItem.status = 'uploaded';
+					fileItem.file = uploadedFile;
+					fileItem.id = uploadedFile.id;
+					fileItem.collection_name =
+						uploadedFile?.meta?.collection_name || uploadedFile?.collection_name;
+					fileItem.url = `${WEBUI_API_BASE_URL}/files/${uploadedFile.id}`;
+
+					files = files;
 				} else {
 					files = files.filter((item) => item?.itemId !== tempItemId);
-					return null;
 				}
 			} catch (e) {
 				toast.error(`${e}`);
@@ -847,45 +800,13 @@
 					},
 
 					insertTextHandler: insertTextAtCursor,
-					onUpload: async (e) => {
+					onUpload: (e) => {
 						const { type, data } = e;
 
 						if (type === 'file') {
 							if (files.find((f) => f.id === data.id)) {
 								return;
 							}
-							
-							// Validate total if file was already processed (has id)
-							if (data.id) {
-								try {
-									// Collect all file IDs from current list + new file
-									const currentFileIds = files
-										.filter(f => f.id && f.type !== 'image')
-										.map(f => f.id);
-									const allFileIds = [...currentFileIds, data.id];
-									
-									// Validate total character count of all files
-									await validateFilesTotal(localStorage.token, allFileIds);
-								} catch (error) {
-									// Show error toast and don't add file to list
-									let errorMessage = typeof error === 'string' ? error : error?.detail || 'Error validating file';
-									
-									// Check if it's the cumulative character limit error and translate it
-									const cumulativeLimitMatch = errorMessage.match(/Combined files contain\s+([\d,]+)\s+characters.*maximum allowed is\s+([\d,]+)/);
-									if (cumulativeLimitMatch) {
-										const totalChars = cumulativeLimitMatch[1].replace(/,/g, '');
-										const maxChars = cumulativeLimitMatch[2].replace(/,/g, '');
-										errorMessage = $i18n.t('Total file content exceeds maximum character limit. Combined files contain {{totalChars}} characters, but maximum allowed is {{maxChars}} characters.', {
-											totalChars: parseInt(totalChars).toLocaleString(),
-											maxChars: parseInt(maxChars).toLocaleString()
-										});
-									}
-									
-									toast.error(errorMessage);
-									return;
-								}
-							}
-							
 							files = [
 								...files,
 								{
@@ -914,45 +835,13 @@
 					},
 
 					insertTextHandler: insertTextAtCursor,
-					onUpload: async (e) => {
+					onUpload: (e) => {
 						const { type, data } = e;
 
 						if (type === 'file') {
 							if (files.find((f) => f.id === data.id)) {
 								return;
 							}
-							
-							// Validate total if file was already processed (has id)
-							if (data.id) {
-								try {
-									// Collect all file IDs from current list + new file
-									const currentFileIds = files
-										.filter(f => f.id && f.type !== 'image')
-										.map(f => f.id);
-									const allFileIds = [...currentFileIds, data.id];
-									
-									// Validate total character count of all files
-									await validateFilesTotal(localStorage.token, allFileIds);
-								} catch (error) {
-									// Show error toast and don't add file to list
-									let errorMessage = typeof error === 'string' ? error : error?.detail || 'Error validating file';
-									
-									// Check if it's the cumulative character limit error and translate it
-									const cumulativeLimitMatch = errorMessage.match(/Combined files contain\s+([\d,]+)\s+characters.*maximum allowed is\s+([\d,]+)/);
-									if (cumulativeLimitMatch) {
-										const totalChars = cumulativeLimitMatch[1].replace(/,/g, '');
-										const maxChars = cumulativeLimitMatch[2].replace(/,/g, '');
-										errorMessage = $i18n.t('Total file content exceeds maximum character limit. Combined files contain {{totalChars}} characters, but maximum allowed is {{maxChars}} characters.', {
-											totalChars: parseInt(totalChars).toLocaleString(),
-											maxChars: parseInt(maxChars).toLocaleString()
-										});
-									}
-									
-									toast.error(errorMessage);
-									return;
-								}
-							}
-							
 							files = [
 								...files,
 								{
@@ -981,45 +870,13 @@
 					},
 
 					insertTextHandler: insertTextAtCursor,
-					onUpload: async (e) => {
+					onUpload: (e) => {
 						const { type, data } = e;
 
 						if (type === 'file') {
 							if (files.find((f) => f.id === data.id)) {
 								return;
 							}
-							
-							// Validate total if file was already processed (has id)
-							if (data.id) {
-								try {
-									// Collect all file IDs from current list + new file
-									const currentFileIds = files
-										.filter(f => f.id && f.type !== 'image')
-										.map(f => f.id);
-									const allFileIds = [...currentFileIds, data.id];
-									
-									// Validate total character count of all files
-									await validateFilesTotal(localStorage.token, allFileIds);
-								} catch (error) {
-									// Show error toast and don't add file to list
-									let errorMessage = typeof error === 'string' ? error : error?.detail || 'Error validating file';
-									
-									// Check if it's the cumulative character limit error and translate it
-									const cumulativeLimitMatch = errorMessage.match(/Combined files contain\s+([\d,]+)\s+characters.*maximum allowed is\s+([\d,]+)/);
-									if (cumulativeLimitMatch) {
-										const totalChars = cumulativeLimitMatch[1].replace(/,/g, '');
-										const maxChars = cumulativeLimitMatch[2].replace(/,/g, '');
-										errorMessage = $i18n.t('Total file content exceeds maximum character limit. Combined files contain {{totalChars}} characters, but maximum allowed is {{maxChars}} characters.', {
-											totalChars: parseInt(totalChars).toLocaleString(),
-											maxChars: parseInt(maxChars).toLocaleString()
-										});
-									}
-									
-									toast.error(errorMessage);
-									return;
-								}
-							}
-							
 							files = [
 								...files,
 								{
@@ -1204,7 +1061,7 @@
 							id="message-input-container"
 							class="flex-1 flex flex-col relative w-full shadow-lg rounded-3xl border {$temporaryChatEnabled
 								? 'border-dashed border-gray-100 dark:border-gray-800 hover:border-gray-200 focus-within:border-gray-200 hover:dark:border-gray-700 focus-within:dark:border-gray-700'
-								: ' border-gray-100 dark:border-gray-850 hover:border-gray-200 focus-within:border-gray-100 hover:dark:border-gray-800 focus-within:dark:border-gray-800'}  transition px-1 bg-white/5 dark:bg-gray-500/5 backdrop-blur-sm dark:text-gray-100"
+								: ' border-gray-100/30 dark:border-gray-850/30 hover:border-gray-200 focus-within:border-gray-100 hover:dark:border-gray-800 focus-within:dark:border-gray-800'}  transition px-1 bg-white/5 dark:bg-gray-500/5 backdrop-blur-sm dark:text-gray-100"
 							dir={$settings?.chatDirection ?? 'auto'}
 						>
 							{#if atSelectedModel !== undefined}
@@ -1278,15 +1135,7 @@
 															: 'outline-hidden focus:outline-hidden group-hover:visible invisible transition'}"
 														type="button"
 														aria-label={$i18n.t('Remove file')}
-														on:click={async () => {
-															// If file was already processed (has id), delete from backend to update accumulator
-															if (file.id) {
-																try {
-																	await deleteFileById(localStorage.token, file.id);
-																} catch (e) {
-																	console.error(`Error deleting file ${file.id}:`, e);
-																}
-															}
+														on:click={() => {
 															files.splice(fileIdx, 1);
 															files = files;
 														}}
@@ -1317,14 +1166,6 @@
 												small={true}
 												modal={['file', 'collection'].includes(file?.type)}
 												on:dismiss={async () => {
-													// If file was already processed (has id), delete from backend to update accumulator
-													if (file.id) {
-														try {
-															await deleteFileById(localStorage.token, file.id);
-														} catch (e) {
-															console.error(`Error deleting file ${file.id}:`, e);
-														}
-													}
 													// Remove from UI state
 													files.splice(fileIdx, 1);
 													files = files;
@@ -1639,6 +1480,7 @@
 										<div class="ml-1 flex gap-1.5">
 											<Tooltip content={$i18n.t('Valves')} placement="top">
 												<button
+													type="button"
 													id="model-valves-button"
 													class="bg-transparent hover:bg-gray-100 text-gray-700 dark:text-white dark:hover:bg-gray-800 rounded-full size-8 flex justify-center items-center outline-hidden focus:outline-hidden"
 													on:click={() => {

@@ -22,6 +22,7 @@ from fastapi import (
 )
 
 from fastapi.responses import FileResponse, StreamingResponse
+
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import SRC_LOG_LEVELS
 from open_webui.retrieval.vector.factory import VECTOR_DB_CLIENT
@@ -34,12 +35,19 @@ from open_webui.models.files import (
     Files,
 )
 from open_webui.models.knowledge import Knowledges
+from open_webui.models.groups import Groups
+
 
 from open_webui.routers.knowledge import get_knowledge, get_knowledge_list
 from open_webui.routers.retrieval import ProcessFileForm, process_file
 from open_webui.routers.audio import transcribe
+
 from open_webui.storage.provider import Storage
+
+
 from open_webui.utils.auth import get_admin_user, get_verified_user
+from open_webui.utils.access_control import has_access
+
 from pydantic import BaseModel
 
 log = logging.getLogger(__name__)
@@ -53,31 +61,37 @@ router = APIRouter()
 ############################
 
 
+# TODO: Optimize this function to use the knowledge_file table for faster lookups.
 def has_access_to_file(
     file_id: Optional[str], access_type: str, user=Depends(get_verified_user)
 ) -> bool:
     file = Files.get_file_by_id(file_id)
     log.debug(f"Checking if user has {access_type} access to file")
-
     if not file:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    has_access = False
-    knowledge_base_id = file.meta.get("collection_name") if file.meta else None
+    knowledge_bases = Knowledges.get_knowledges_by_file_id(file_id)
+    user_group_ids = {group.id for group in Groups.get_groups_by_member_id(user.id)}
 
+    for knowledge_base in knowledge_bases:
+        if knowledge_base.user_id == user.id or has_access(
+            user.id, access_type, knowledge_base.access_control, user_group_ids
+        ):
+            return True
+
+    knowledge_base_id = file.meta.get("collection_name") if file.meta else None
     if knowledge_base_id:
         knowledge_bases = Knowledges.get_knowledge_bases_by_user_id(
             user.id, access_type
         )
         for knowledge_base in knowledge_bases:
             if knowledge_base.id == knowledge_base_id:
-                has_access = True
-                break
+                return True
 
-    return has_access
+    return False
 
 
 ############################
@@ -85,7 +99,7 @@ def has_access_to_file(
 ############################
 
 
-def process_uploaded_file(request, file, file_path, file_item, file_metadata, user):
+async def process_uploaded_file(request, file, file_path, file_item, file_metadata, user):
     try:
         if file.content_type:
             stt_supported_content_types = getattr(
@@ -104,7 +118,7 @@ def process_uploaded_file(request, file, file_path, file_item, file_metadata, us
                 file_path = Storage.get_file(file_path)
                 result = transcribe(request, file_path, file_metadata, user)
 
-                process_file(
+                await process_file(
                     request,
                     ProcessFileForm(
                         file_id=file_item.id, content=result.get("text", "")
@@ -114,7 +128,7 @@ def process_uploaded_file(request, file, file_path, file_item, file_metadata, us
             elif (not file.content_type.startswith(("image/", "video/"))) or (
                 request.app.state.config.CONTENT_EXTRACTION_ENGINE == "external"
             ):
-                process_file(request, ProcessFileForm(file_id=file_item.id), user=user)
+                await process_file(request, ProcessFileForm(file_id=file_item.id), user=user)
             else:
                 raise Exception(
                     f"File type {file.content_type} is not supported for processing"
@@ -123,7 +137,7 @@ def process_uploaded_file(request, file, file_path, file_item, file_metadata, us
             log.info(
                 f"File type {file.content_type} is not provided, but trying to process anyway"
             )
-            process_file(request, ProcessFileForm(file_id=file_item.id), user=user)
+            await process_file(request, ProcessFileForm(file_id=file_item.id), user=user)
     except Exception as e:
         log.error(f"Error processing file: {file_item.id}")
         Files.update_file_data_by_id(
@@ -156,7 +170,7 @@ def upload_file(
     )
 
 
-def upload_file_handler(
+async def upload_file_handler(
     request: Request,
     file: UploadFile = File(...),
     metadata: Optional[dict | str] = Form(None),
@@ -246,7 +260,7 @@ def upload_file_handler(
                 )
                 return {"status": True, **file_item.model_dump()}
             else:
-                process_uploaded_file(
+                await process_uploaded_file(
                     request,
                     file,
                     file_path,
@@ -411,9 +425,8 @@ async def get_file_process_status(
 
             async def event_stream(file_item):
                 if file_item:
-                    file_id = file_item.id  # Store ID before loop
                     for _ in range(MAX_FILE_PROCESSING_DURATION):
-                        file_item = Files.get_file_by_id(file_id)
+                        file_item = Files.get_file_by_id(file_item.id)
                         if file_item:
                             data = file_item.model_dump().get("data", {})
                             status = data.get("status")
@@ -429,10 +442,6 @@ async def get_file_process_status(
                             else:
                                 # Legacy
                                 break
-                        else:
-                            # File was deleted, send error and break
-                            yield f"data: {json.dumps({'status': 'not_found'})}\n\n"
-                            break
 
                         await asyncio.sleep(0.5)
                 else:
@@ -506,7 +515,7 @@ async def update_file_data_content_by_id(
         or has_access_to_file(id, "write", user)
     ):
         try:
-            process_file(
+            await process_file(
                 request,
                 ProcessFileForm(file_id=id, content=form_data.content),
                 user=user,
@@ -711,7 +720,7 @@ async def get_file_content_by_id(id: str, user=Depends(get_verified_user)):
 
 
 @router.delete("/{id}")
-async def delete_file_by_id(id: str, request: Request, user=Depends(get_verified_user)):
+async def delete_file_by_id(id: str, user=Depends(get_verified_user)):
     file = Files.get_file_by_id(id)
 
     if not file:
@@ -731,23 +740,6 @@ async def delete_file_by_id(id: str, request: Request, user=Depends(get_verified
             try:
                 Storage.delete_file(file.path)
                 VECTOR_DB_CLIENT.delete(collection_name=f"file-{id}")
-                
-                # Subtract file's character count from accumulator when file is manually removed
-                if hasattr(request.app.state, "user_char_accumulator"):
-                    if user.id in request.app.state.user_char_accumulator:
-                        # Get character count of the removed file
-                        file_content = file.data.get("content", "") if file.data else ""
-                        file_char_count = len(file_content)
-                        
-                        # Subtract from accumulator (ensure it doesn't go negative)
-                        current_total = request.app.state.user_char_accumulator[user.id]
-                        new_total = max(0, current_total - file_char_count)
-                        request.app.state.user_char_accumulator[user.id] = new_total
-                        
-                        log.debug(
-                            f"Subtracting {file_char_count:,} chars from accumulator for user {user.id} "
-                            f"(file {id} removed): {current_total:,} -> {new_total:,} chars"
-                        )
             except Exception as e:
                 log.exception(e)
                 log.error("Error deleting files")
@@ -766,147 +758,3 @@ async def delete_file_by_id(id: str, request: Request, user=Depends(get_verified
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
-
-
-############################
-# Validate and Add File to Accumulator
-############################
-
-
-class ValidateFilesForm(BaseModel):
-    file_ids: list[str]
-
-
-@router.post("/validate-total")
-async def validate_files_total(
-    form_data: ValidateFilesForm, request: Request, user=Depends(get_verified_user)
-):
-    """
-    Validates if the total character count of a list of files exceeds the limit.
-    This endpoint considers ALL files in the list, not just the accumulator.
-    """
-    # Validate character limit if configured (FILE_MAX_CHARS > 0 means enabled)
-    if request.app.state.config.FILE_MAX_CHARS <= 0:
-        return {"valid": True, "total_chars": 0, "max_chars": 0}
-
-    max_chars = request.app.state.config.FILE_MAX_CHARS
-    total_chars = 0
-    file_chars = {}
-
-    # Calculate total characters from all files in the list
-    for file_id in form_data.file_ids:
-        if not file_id:
-            continue
-            
-        file = Files.get_file_by_id(file_id)
-        if not file:
-            continue
-
-        # Check access
-        if not (
-            file.user_id == user.id
-            or user.role == "admin"
-            or has_access_to_file(file_id, "read", user)
-        ):
-            continue
-
-        # Get file content and count characters
-        file_content = file.data.get("content", "") if file.data else ""
-        char_count = len(file_content)
-        file_chars[file_id] = char_count
-        total_chars += char_count
-
-    # Validate against total character limit
-    if total_chars > max_chars:
-        error_message = (
-            f"Total file content exceeds maximum character limit. "
-            f"Combined files contain {total_chars:,} characters, "
-            f"but maximum allowed is {max_chars:,} characters."
-        )
-
-        log.warning(
-            f"Files validation failed for user {user.id}: {error_message} "
-            f"(Total: {total_chars:,} chars, Max: {max_chars:,} chars)"
-        )
-
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=ERROR_MESSAGES.DEFAULT(error_message),
-        )
-
-    log.debug(
-        f"Files validation passed for user {user.id}: {total_chars:,} chars (max: {max_chars:,} chars)"
-    )
-
-    return {
-        "valid": True,
-        "total_chars": total_chars,
-        "max_chars": max_chars,
-        "file_chars": file_chars
-    }
-
-
-@router.post("/{id}/validate-add")
-async def validate_and_add_file_to_accumulator(
-    id: str, request: Request, user=Depends(get_verified_user)
-):
-    """
-    Validates if an already processed file can be added to the character accumulator.
-    If validation passes, adds the file's character count to the accumulator.
-    """
-    file = Files.get_file_by_id(id)
-
-    if not file:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=ERROR_MESSAGES.NOT_FOUND,
-        )
-
-    if not (
-        file.user_id == user.id
-        or user.role == "admin"
-        or has_access_to_file(id, "read", user)
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=ERROR_MESSAGES.NOT_FOUND,
-        )
-
-    file_content = file.data.get("content", "") if file.data else ""
-    char_count = len(file_content)
-
-    # Validate character limit if configured (FILE_MAX_CHARS > 0 means enabled)
-    if request.app.state.config.FILE_MAX_CHARS > 0:
-        max_chars = request.app.state.config.FILE_MAX_CHARS
-
-        if not hasattr(request.app.state, "user_char_accumulator"):
-            request.app.state.user_char_accumulator = {}
-        current_total = request.app.state.user_char_accumulator.get(user.id, 0)
-
-        total_chars = current_total + char_count
-
-        if total_chars > max_chars:
-            error_message = (
-                f"Total file content exceeds maximum character limit. "
-                f"Combined files contain {total_chars:,} characters, "
-                f"but maximum allowed is {max_chars:,} characters."
-            )
-
-            log.warning(
-                f"File {file.id} ({file.filename}) rejected when adding to accumulator: {error_message} "
-                f"(Current file: {char_count:,} chars, Accumulator: {current_total:,} chars)"
-            )
-
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=ERROR_MESSAGES.DEFAULT(error_message),
-            )
-
-        # If validation passes, update accumulator with new total
-        request.app.state.user_char_accumulator[user.id] = total_chars
-        log.debug(
-            f"File {file.id} ({file.filename}) validated and added to accumulator for user {user.id}. "
-            f"Accumulator updated: {current_total:,} -> {total_chars:,} chars"
-        )
-
-    return {"message": "File validated and added to accumulator successfully", "char_count": char_count}

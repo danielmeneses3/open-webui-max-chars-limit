@@ -3,6 +3,7 @@ import logging
 import ftfy
 import sys
 import json
+import asyncio
 
 from azure.identity import DefaultAzureCredential
 from langchain_community.document_loaders import (
@@ -190,9 +191,10 @@ class Loader:
         self.user = kwargs.get("user", None)
         self.kwargs = kwargs
 
-    def load(
+    def _load_sync(
         self, filename: str, file_content_type: str, file_path: str
     ) -> list[Document]:
+        """Synchronous helper for document loading in threadpool"""
         loader = self._get_loader(filename, file_content_type, file_path)
         docs = loader.load()
 
@@ -202,6 +204,13 @@ class Loader:
             )
             for doc in docs
         ]
+
+    async def load(
+        self, filename: str, file_content_type: str, file_path: str
+    ) -> list[Document]:
+        return await asyncio.to_thread(
+            self._load_sync, filename, file_content_type, file_path
+        )
 
     def _is_text_file(self, file_ext: str, file_content_type: str) -> bool:
         return file_ext in known_source_ext or (
@@ -322,12 +331,14 @@ class Loader:
                     file_path=file_path,
                     api_endpoint=self.kwargs.get("DOCUMENT_INTELLIGENCE_ENDPOINT"),
                     api_key=self.kwargs.get("DOCUMENT_INTELLIGENCE_KEY"),
+                    api_model=self.kwargs.get("DOCUMENT_INTELLIGENCE_MODEL"),
                 )
             else:
                 loader = AzureAIDocumentIntelligenceLoader(
                     file_path=file_path,
                     api_endpoint=self.kwargs.get("DOCUMENT_INTELLIGENCE_ENDPOINT"),
                     azure_credential=DefaultAzureCredential(),
+                    api_model=self.kwargs.get("DOCUMENT_INTELLIGENCE_MODEL"),
                 )
         elif self.engine == "mineru" and file_ext in [
             "pdf"
