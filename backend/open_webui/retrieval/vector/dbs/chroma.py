@@ -4,6 +4,7 @@ from chromadb import Settings
 from chromadb.utils.batch_utils import create_batches
 
 from typing import Optional
+from threading import RLock
 
 from open_webui.retrieval.vector.main import (
     VectorDBBase,
@@ -60,42 +61,48 @@ class ChromaClient(VectorDBBase):
                 tenant=CHROMA_TENANT,
                 database=CHROMA_DATABASE,
             )
+        
+        # Thread safety lock for concurrent access
+        self._lock = RLock()
 
     def has_collection(self, collection_name: str) -> bool:
         # Check if the collection exists based on the collection name.
-        collection_names = self.client.list_collections()
-        return collection_name in collection_names
+        with self._lock:
+            collection_names = self.client.list_collections()
+            return collection_name in collection_names
 
     def delete_collection(self, collection_name: str):
         # Delete the collection based on the collection name.
-        return self.client.delete_collection(name=collection_name)
+        with self._lock:
+            return self.client.delete_collection(name=collection_name)
 
     def search(
         self, collection_name: str, vectors: list[list[float | int]], limit: int
     ) -> Optional[SearchResult]:
         # Search for the nearest neighbor items based on the vectors and return 'limit' number of results.
         try:
-            collection = self.client.get_collection(name=collection_name)
-            if collection:
-                result = collection.query(
-                    query_embeddings=vectors,
-                    n_results=limit,
-                )
+            with self._lock:
+                collection = self.client.get_collection(name=collection_name)
+                if collection:
+                    result = collection.query(
+                        query_embeddings=vectors,
+                        n_results=limit,
+                    )
 
-                # chromadb has cosine distance, 2 (worst) -> 0 (best). Re-odering to 0 -> 1
-                # https://docs.trychroma.com/docs/collections/configure cosine equation
-                distances: list = result["distances"][0]
-                distances = [2 - dist for dist in distances]
-                distances = [[dist / 2 for dist in distances]]
+                    # chromadb has cosine distance, 2 (worst) -> 0 (best). Re-odering to 0 -> 1
+                    # https://docs.trychroma.com/docs/collections/configure cosine equation
+                    distances: list = result["distances"][0]
+                    distances = [2 - dist for dist in distances]
+                    distances = [[dist / 2 for dist in distances]]
 
-                return SearchResult(
-                    **{
-                        "ids": result["ids"],
-                        "distances": distances,
-                        "documents": result["documents"],
-                        "metadatas": result["metadatas"],
-                    }
-                )
+                    return SearchResult(
+                        **{
+                            "ids": result["ids"],
+                            "distances": distances,
+                            "documents": result["documents"],
+                            "metadatas": result["metadatas"],
+                        }
+                    )
             return None
         except Exception as e:
             return None
@@ -105,13 +112,31 @@ class ChromaClient(VectorDBBase):
     ) -> Optional[GetResult]:
         # Query the items from the collection based on the filter.
         try:
+            with self._lock:
+                collection = self.client.get_collection(name=collection_name)
+                if collection:
+                    result = collection.get(
+                        where=filter,
+                        limit=limit,
+                    )
+
+                    return GetResult(
+                        **{
+                            "ids": [result["ids"]],
+                            "documents": [result["documents"]],
+                            "metadatas": [result["metadatas"]],
+                        }
+                    )
+            return None
+        except:
+            return None
+
+    def get(self, collection_name: str) -> Optional[GetResult]:
+        # Get all the items in the collection.
+        with self._lock:
             collection = self.client.get_collection(name=collection_name)
             if collection:
-                result = collection.get(
-                    where=filter,
-                    limit=limit,
-                )
-
+                result = collection.get()
                 return GetResult(
                     **{
                         "ids": [result["ids"]],
@@ -119,58 +144,44 @@ class ChromaClient(VectorDBBase):
                         "metadatas": [result["metadatas"]],
                     }
                 )
-            return None
-        except:
-            return None
-
-    def get(self, collection_name: str) -> Optional[GetResult]:
-        # Get all the items in the collection.
-        collection = self.client.get_collection(name=collection_name)
-        if collection:
-            result = collection.get()
-            return GetResult(
-                **{
-                    "ids": [result["ids"]],
-                    "documents": [result["documents"]],
-                    "metadatas": [result["metadatas"]],
-                }
-            )
         return None
 
     def insert(self, collection_name: str, items: list[VectorItem]):
         # Insert the items into the collection, if the collection does not exist, it will be created.
-        collection = self.client.get_or_create_collection(
-            name=collection_name, metadata={"hnsw:space": "cosine"}
-        )
+        with self._lock:
+            collection = self.client.get_or_create_collection(
+                name=collection_name, metadata={"hnsw:space": "cosine"}
+            )
 
-        ids = [item["id"] for item in items]
-        documents = [item["text"] for item in items]
-        embeddings = [item["vector"] for item in items]
-        metadatas = [process_metadata(item["metadata"]) for item in items]
+            ids = [item["id"] for item in items]
+            documents = [item["text"] for item in items]
+            embeddings = [item["vector"] for item in items]
+            metadatas = [process_metadata(item["metadata"]) for item in items]
 
-        for batch in create_batches(
-            api=self.client,
-            documents=documents,
-            embeddings=embeddings,
-            ids=ids,
-            metadatas=metadatas,
-        ):
-            collection.add(*batch)
+            for batch in create_batches(
+                api=self.client,
+                documents=documents,
+                embeddings=embeddings,
+                ids=ids,
+                metadatas=metadatas,
+            ):
+                collection.add(*batch)
 
     def upsert(self, collection_name: str, items: list[VectorItem]):
         # Update the items in the collection, if the items are not present, insert them. If the collection does not exist, it will be created.
-        collection = self.client.get_or_create_collection(
-            name=collection_name, metadata={"hnsw:space": "cosine"}
-        )
+        with self._lock:
+            collection = self.client.get_or_create_collection(
+                name=collection_name, metadata={"hnsw:space": "cosine"}
+            )
 
-        ids = [item["id"] for item in items]
-        documents = [item["text"] for item in items]
-        embeddings = [item["vector"] for item in items]
-        metadatas = [process_metadata(item["metadata"]) for item in items]
+            ids = [item["id"] for item in items]
+            documents = [item["text"] for item in items]
+            embeddings = [item["vector"] for item in items]
+            metadatas = [process_metadata(item["metadata"]) for item in items]
 
-        collection.upsert(
-            ids=ids, documents=documents, embeddings=embeddings, metadatas=metadatas
-        )
+            collection.upsert(
+                ids=ids, documents=documents, embeddings=embeddings, metadatas=metadatas
+            )
 
     def delete(
         self,
@@ -180,12 +191,13 @@ class ChromaClient(VectorDBBase):
     ):
         # Delete the items from the collection based on the ids.
         try:
-            collection = self.client.get_collection(name=collection_name)
-            if collection:
-                if ids:
-                    collection.delete(ids=ids)
-                elif filter:
-                    collection.delete(where=filter)
+            with self._lock:
+                collection = self.client.get_collection(name=collection_name)
+                if collection:
+                    if ids:
+                        collection.delete(ids=ids)
+                    elif filter:
+                        collection.delete(where=filter)
         except Exception as e:
             # If collection doesn't exist, that's fine - nothing to delete
             log.debug(
@@ -195,4 +207,5 @@ class ChromaClient(VectorDBBase):
 
     def reset(self):
         # Resets the database. This will delete all collections and item entries.
-        return self.client.reset()
+        with self._lock:
+            return self.client.reset()

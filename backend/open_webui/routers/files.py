@@ -99,7 +99,11 @@ def has_access_to_file(
 ############################
 
 
-def process_uploaded_file(request, file, file_path, file_item, file_metadata, user):
+async def process_uploaded_file_async(request, file, file_path, file_item, file_metadata, user):
+    """
+    Async version of process_uploaded_file that uses the async process_file.
+    This allows proper async handling and prevents blocking the event loop.
+    """
     try:
         if file.content_type:
             stt_supported_content_types = getattr(
@@ -115,10 +119,13 @@ def process_uploaded_file(request, file, file_path, file_item, file_metadata, us
                     else ["audio/*", "video/webm"]
                 )
             ):
-                file_path = Storage.get_file(file_path)
-                result = transcribe(request, file_path, file_metadata, user)
+                file_path_resolved = await asyncio.to_thread(Storage.get_file, file_path)
+                result = await asyncio.to_thread(
+                    transcribe, request, file_path_resolved, file_metadata, user
+                )
 
-                process_file(
+                # Use async process_file
+                await process_file(
                     request,
                     ProcessFileForm(
                         file_id=file_item.id, content=result.get("text", "")
@@ -128,7 +135,10 @@ def process_uploaded_file(request, file, file_path, file_item, file_metadata, us
             elif (not file.content_type.startswith(("image/", "video/"))) or (
                 request.app.state.config.CONTENT_EXTRACTION_ENGINE == "external"
             ):
-                process_file(request, ProcessFileForm(file_id=file_item.id), user=user)
+                # Use async process_file
+                await process_file(
+                    request, ProcessFileForm(file_id=file_item.id), user=user
+                )
             else:
                 raise Exception(
                     f"File type {file.content_type} is not supported for processing"
@@ -137,15 +147,55 @@ def process_uploaded_file(request, file, file_path, file_item, file_metadata, us
             log.info(
                 f"File type {file.content_type} is not provided, but trying to process anyway"
             )
-            process_file(request, ProcessFileForm(file_id=file_item.id), user=user)
+            # Use async process_file
+            await process_file(
+                request, ProcessFileForm(file_id=file_item.id), user=user
+            )
     except Exception as e:
         log.error(f"Error processing file: {file_item.id}")
+        # Fast DB operation, no need for asyncio.to_thread
         Files.update_file_data_by_id(
             file_item.id,
             {
                 "status": "failed",
                 "error": str(e.detail) if hasattr(e, "detail") else str(e),
             },
+        )
+
+
+def process_uploaded_file(request, file, file_path, file_item, file_metadata, user):
+    """
+    Sync wrapper for process_uploaded_file_async.
+    This is used by background_tasks which expects a sync function.
+    It creates a new event loop to run the async function.
+    """
+    try:
+        # Try to get the running event loop
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            # If loop is already running, schedule the coroutine
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor() as executor:
+                future = executor.submit(
+                    asyncio.run,
+                    process_uploaded_file_async(
+                        request, file, file_path, file_item, file_metadata, user
+                    )
+                )
+                future.result()
+        else:
+            # Run in the current loop
+            loop.run_until_complete(
+                process_uploaded_file_async(
+                    request, file, file_path, file_item, file_metadata, user
+                )
+            )
+    except RuntimeError:
+        # No event loop exists, create a new one
+        asyncio.run(
+            process_uploaded_file_async(
+                request, file, file_path, file_item, file_metadata, user
+            )
         )
 
 

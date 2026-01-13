@@ -1,4 +1,6 @@
 import requests
+import aiohttp
+import aiofiles
 import logging, os
 from typing import Iterator, List, Union
 from urllib.parse import quote
@@ -89,3 +91,63 @@ class ExternalDocumentLoader(BaseLoader):
             raise Exception(
                 f"Error loading document: {response.status_code} {response.text}"
             )
+
+    async def aload(self) -> List[Document]:
+        """Async version of load() using aiohttp and aiofiles."""
+        async with aiofiles.open(self.file_path, "rb") as f:
+            data = await f.read()
+
+        headers = {}
+        if self.mime_type is not None:
+            headers["Content-Type"] = self.mime_type
+
+        if self.api_key is not None:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        try:
+            headers["X-Filename"] = quote(os.path.basename(self.file_path))
+        except:
+            pass
+
+        if self.user is not None:
+            headers = include_user_info_headers(headers, self.user)
+
+        url = self.url
+        if url.endswith("/"):
+            url = url[:-1]
+
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.put(f"{url}/process", data=data, headers=headers) as response:
+                    if response.ok:
+                        response_data = await response.json()
+                        if response_data:
+                            if isinstance(response_data, dict):
+                                return [
+                                    Document(
+                                        page_content=response_data.get("page_content"),
+                                        metadata=response_data.get("metadata"),
+                                    )
+                                ]
+                            elif isinstance(response_data, list):
+                                documents = []
+                                for document in response_data:
+                                    documents.append(
+                                        Document(
+                                            page_content=document.get("page_content"),
+                                            metadata=document.get("metadata"),
+                                        )
+                                    )
+                                return documents
+                            else:
+                                raise Exception("Error loading document: Unable to parse content")
+                        else:
+                            raise Exception("Error loading document: No content returned")
+                    else:
+                        response_text = await response.text()
+                        raise Exception(
+                            f"Error loading document: {response.status} {response_text}"
+                        )
+        except aiohttp.ClientError as e:
+            log.error(f"Error connecting to endpoint: {e}")
+            raise Exception(f"Error connecting to endpoint: {e}")

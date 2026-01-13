@@ -1,6 +1,9 @@
 import os
 import time
+import asyncio
 import requests
+import aiohttp
+import aiofiles
 import logging
 import json
 from typing import List, Optional
@@ -252,6 +255,215 @@ class DatalabMarkerLoader:
         try:
             with open(output_path, "w", encoding="utf-8") as f:
                 f.write(full_text)
+            log.info(f"Saved Marker output to: {output_path}")
+        except Exception as e:
+            log.warning(f"Failed to write marker output to disk: {e}")
+
+        metadata = {
+            "source": filename,
+            "output_format": final_result.get("output_format", self.output_format),
+            "page_count": final_result.get("page_count", 0),
+            "processed_with_llm": self.use_llm,
+            "request_id": request_id or "",
+        }
+
+        images = final_result.get("images", {})
+        if images:
+            metadata["image_count"] = len(images)
+            metadata["images"] = json.dumps(list(images.keys()))
+
+        for k, v in metadata.items():
+            if isinstance(v, (dict, list)):
+                metadata[k] = json.dumps(v)
+            elif v is None:
+                metadata[k] = ""
+
+        return [Document(page_content=full_text, metadata=metadata)]
+
+    async def aload(self) -> List[Document]:
+        """Async version of load() using aiohttp and aiofiles."""
+        filename = os.path.basename(self.file_path)
+        mime_type = self._get_mime_type(filename)
+        headers = {"X-Api-Key": self.api_key}
+
+        form_data_dict = {
+            "use_llm": str(self.use_llm).lower(),
+            "skip_cache": str(self.skip_cache).lower(),
+            "force_ocr": str(self.force_ocr).lower(),
+            "paginate": str(self.paginate).lower(),
+            "strip_existing_ocr": str(self.strip_existing_ocr).lower(),
+            "disable_image_extraction": str(self.disable_image_extraction).lower(),
+            "format_lines": str(self.format_lines).lower(),
+            "output_format": self.output_format,
+        }
+
+        if self.additional_config and self.additional_config.strip():
+            form_data_dict["additional_config"] = self.additional_config
+
+        log.info(
+            f"Datalab Marker POST request parameters: {{'filename': '{filename}', 'mime_type': '{mime_type}', **{form_data_dict}}}"
+        )
+
+        try:
+            async with aiofiles.open(self.file_path, "rb") as f:
+                file_content = await f.read()
+
+            # Prepare multipart form data
+            form_data = aiohttp.FormData()
+            form_data.add_field(
+                'file',
+                file_content,
+                filename=filename,
+                content_type=mime_type
+            )
+            for key, value in form_data_dict.items():
+                if value is not None:
+                    form_data.add_field(key, str(value))
+
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    f"{self.api_base_url}",
+                    data=form_data,
+                    headers=headers,
+                ) as response:
+                    response.raise_for_status()
+                    result = await response.json()
+
+        except FileNotFoundError:
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND, detail=f"File not found: {self.file_path}"
+            )
+        except aiohttp.ClientError as e:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail=f"Datalab Marker request failed: {e}",
+            )
+        except json.JSONDecodeError as e:
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY, detail=f"Invalid JSON response: {e}"
+            )
+        except Exception as e:
+            raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
+        if not result.get("success"):
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail=f"Datalab Marker request failed: {result.get('error', 'Unknown error')}",
+            )
+
+        check_url = result.get("request_check_url")
+        request_id = result.get("request_id")
+
+        # Check if this is a direct response (self-hosted) or polling response (DataLab)
+        if check_url:
+            # DataLab polling pattern - async version
+            poll_result = None
+            async with aiohttp.ClientSession() as session:
+                for _ in range(300):  # Up to 10 minutes
+                    await asyncio.sleep(2)
+                    try:
+                        async with session.get(check_url, headers=headers) as poll_response:
+                            poll_response.raise_for_status()
+                            poll_result = await poll_response.json()
+                    except (aiohttp.ClientError, json.JSONDecodeError) as e:
+                        log.error(f"Polling error: {e}")
+                        raise HTTPException(
+                            status.HTTP_502_BAD_GATEWAY, detail=f"Polling failed: {e}"
+                        )
+
+                    status_val = poll_result.get("status")
+                    success_val = poll_result.get("success")
+
+                    if status_val == "complete":
+                        summary = {
+                            k: poll_result.get(k)
+                            for k in (
+                                "status",
+                                "output_format",
+                                "success",
+                                "error",
+                                "page_count",
+                                "total_cost",
+                            )
+                        }
+                        log.info(
+                            f"Marker processing completed successfully: {json.dumps(summary, indent=2)}"
+                        )
+                        break
+
+                    if status_val == "failed" or success_val is False:
+                        log.error(
+                            f"Marker poll failed full response: {json.dumps(poll_result, indent=2)}"
+                        )
+                        error_msg = (
+                            poll_result.get("error")
+                            or "Marker returned failure without error message"
+                        )
+                        raise HTTPException(
+                            status.HTTP_400_BAD_REQUEST,
+                            detail=f"Marker processing failed: {error_msg}",
+                        )
+                else:
+                    raise HTTPException(
+                        status.HTTP_504_GATEWAY_TIMEOUT,
+                        detail="Marker processing timed out",
+                    )
+
+            if not poll_result.get("success", False):
+                error_msg = poll_result.get("error") or "Unknown processing error"
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST,
+                    detail=f"Final processing failed: {error_msg}",
+                )
+
+            # DataLab format - content in format-specific fields
+            content_key = self.output_format.lower()
+            raw_content = poll_result.get(content_key)
+            final_result = poll_result
+        else:
+            # Self-hosted direct response - content in "output" field
+            if "output" in result:
+                log.info("Self-hosted Marker returned direct response without polling")
+                raw_content = result.get("output")
+                final_result = result
+            else:
+                available_fields = (
+                    list(result.keys())
+                    if isinstance(result, dict)
+                    else "non-dict response"
+                )
+                raise HTTPException(
+                    status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Custom Marker endpoint returned success but no 'output' field found. Available fields: {available_fields}. Expected either 'request_check_url' for polling or 'output' field for direct response.",
+                )
+
+        if self.output_format.lower() == "json":
+            full_text = json.dumps(raw_content, indent=2)
+        elif self.output_format.lower() in {"markdown", "html"}:
+            full_text = str(raw_content).strip()
+        else:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported output format: {self.output_format}",
+            )
+
+        if not full_text:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail="Marker returned empty content",
+            )
+
+        marker_output_dir = os.path.join("/app/backend/data/uploads", "marker_output")
+        os.makedirs(marker_output_dir, exist_ok=True)
+
+        file_ext_map = {"markdown": "md", "json": "json", "html": "html"}
+        file_ext = file_ext_map.get(self.output_format.lower(), "txt")
+        output_filename = f"{os.path.splitext(filename)[0]}.{file_ext}"
+        output_path = os.path.join(marker_output_dir, output_filename)
+
+        try:
+            async with aiofiles.open(output_path, "w", encoding="utf-8") as f:
+                await f.write(full_text)
             log.info(f"Saved Marker output to: {output_path}")
         except Exception as e:
             log.warning(f"Failed to write marker output to disk: {e}")

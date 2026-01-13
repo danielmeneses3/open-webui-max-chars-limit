@@ -1,0 +1,21 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Open WebUI Backend",
+            "type": "debugpy",
+            "request": "attach",
+            "connect": {
+                "host": "localhost",
+                "port": 5678
+            },
+            "pathMappings": [
+                {
+                    "localRoot": "${workspaceFolder}/backend",
+                    "remoteRoot": "/mnt/c/Users/daniel.meneses_visag/Desktop/owui/open-webui-assync-loader/open-webui/backend"
+                }
+            ],
+            "justMyCode": false
+        }
+    ]
+}

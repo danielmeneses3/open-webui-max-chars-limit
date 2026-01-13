@@ -129,17 +129,22 @@ async def reindex_knowledge_files(request: Request, user=Depends(get_verified_us
             detail=ERROR_MESSAGES.UNAUTHORIZED,
         )
 
-    knowledge_bases = Knowledges.get_knowledge_bases()
+    knowledge_bases = await run_in_threadpool(Knowledges.get_knowledge_bases)
 
     log.info(f"Starting reindexing for {len(knowledge_bases)} knowledge bases")
 
     for knowledge_base in knowledge_bases:
         try:
-            files = Knowledges.get_files_by_id(knowledge_base.id)
+            files = await run_in_threadpool(Knowledges.get_files_by_id, knowledge_base.id)
             try:
-                if VECTOR_DB_CLIENT.has_collection(collection_name=knowledge_base.id):
-                    VECTOR_DB_CLIENT.delete_collection(
-                        collection_name=knowledge_base.id
+                has_collection = await run_in_threadpool(
+                    VECTOR_DB_CLIENT.has_collection,
+                    collection_name=knowledge_base.id,
+                )
+                if has_collection:
+                    await run_in_threadpool(
+                        VECTOR_DB_CLIENT.delete_collection,
+                        collection_name=knowledge_base.id,
                     )
             except Exception as e:
                 log.error(f"Error deleting collection {knowledge_base.id}: {str(e)}")
@@ -148,8 +153,7 @@ async def reindex_knowledge_files(request: Request, user=Depends(get_verified_us
             failed_files = []
             for file in files:
                 try:
-                    await run_in_threadpool(
-                        process_file,
+                    await process_file(
                         request,
                         ProcessFileForm(
                             file_id=file.id, collection_name=knowledge_base.id
@@ -190,7 +194,7 @@ class KnowledgeFilesResponse(KnowledgeResponse):
 
 @router.get("/{id}", response_model=Optional[KnowledgeFilesResponse])
 async def get_knowledge_by_id(id: str, user=Depends(get_verified_user)):
-    knowledge = Knowledges.get_knowledge_by_id(id=id)
+    knowledge = await run_in_threadpool(Knowledges.get_knowledge_by_id, id=id)
 
     if knowledge:
         if (
@@ -198,10 +202,10 @@ async def get_knowledge_by_id(id: str, user=Depends(get_verified_user)):
             or knowledge.user_id == user.id
             or has_access(user.id, "read", knowledge.access_control)
         ):
-
+            files = await run_in_threadpool(Knowledges.get_file_metadatas_by_id, knowledge.id)
             return KnowledgeFilesResponse(
                 **knowledge.model_dump(),
-                files=Knowledges.get_file_metadatas_by_id(knowledge.id),
+                files=files,
             )
     else:
         raise HTTPException(
@@ -222,7 +226,7 @@ async def update_knowledge_by_id(
     form_data: KnowledgeForm,
     user=Depends(get_verified_user),
 ):
-    knowledge = Knowledges.get_knowledge_by_id(id=id)
+    knowledge = await run_in_threadpool(Knowledges.get_knowledge_by_id, id=id)
     if not knowledge:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -251,11 +255,12 @@ async def update_knowledge_by_id(
     ):
         form_data.access_control = {}
 
-    knowledge = Knowledges.update_knowledge_by_id(id=id, form_data=form_data)
+    knowledge = await run_in_threadpool(Knowledges.update_knowledge_by_id, id=id, form_data=form_data)
     if knowledge:
+        files = await run_in_threadpool(Knowledges.get_file_metadatas_by_id, knowledge.id)
         return KnowledgeFilesResponse(
             **knowledge.model_dump(),
-            files=Knowledges.get_file_metadatas_by_id(knowledge.id),
+            files=files,
         )
     else:
         raise HTTPException(
@@ -274,13 +279,13 @@ class KnowledgeFileIdForm(BaseModel):
 
 
 @router.post("/{id}/file/add", response_model=Optional[KnowledgeFilesResponse])
-def add_file_to_knowledge_by_id(
+async def add_file_to_knowledge_by_id(
     request: Request,
     id: str,
     form_data: KnowledgeFileIdForm,
     user=Depends(get_verified_user),
 ):
-    knowledge = Knowledges.get_knowledge_by_id(id=id)
+    knowledge = await run_in_threadpool(Knowledges.get_knowledge_by_id, id=id)
     if not knowledge:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -297,7 +302,7 @@ def add_file_to_knowledge_by_id(
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
 
-    file = Files.get_file_by_id(form_data.file_id)
+    file = await run_in_threadpool(Files.get_file_by_id, form_data.file_id)
     if not file:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -310,13 +315,16 @@ def add_file_to_knowledge_by_id(
         )
 
     # Add file to knowledge base
-    Knowledges.add_file_to_knowledge_by_id(
-        knowledge_id=id, file_id=form_data.file_id, user_id=user.id
+    await run_in_threadpool(
+        Knowledges.add_file_to_knowledge_by_id,
+        knowledge_id=id,
+        file_id=form_data.file_id,
+        user_id=user.id,
     )
 
     # Add content to the vector database
     try:
-        process_file(
+        await process_file(
             request,
             ProcessFileForm(file_id=form_data.file_id, collection_name=id),
             user=user,
@@ -329,9 +337,10 @@ def add_file_to_knowledge_by_id(
         )
 
     if knowledge:
+        files = await run_in_threadpool(Knowledges.get_file_metadatas_by_id, knowledge.id)
         return KnowledgeFilesResponse(
             **knowledge.model_dump(),
-            files=Knowledges.get_file_metadatas_by_id(knowledge.id),
+            files=files,
         )
     else:
         raise HTTPException(
@@ -341,13 +350,13 @@ def add_file_to_knowledge_by_id(
 
 
 @router.post("/{id}/file/update", response_model=Optional[KnowledgeFilesResponse])
-def update_file_from_knowledge_by_id(
+async def update_file_from_knowledge_by_id(
     request: Request,
     id: str,
     form_data: KnowledgeFileIdForm,
     user=Depends(get_verified_user),
 ):
-    knowledge = Knowledges.get_knowledge_by_id(id=id)
+    knowledge = await run_in_threadpool(Knowledges.get_knowledge_by_id, id=id)
     if not knowledge:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -365,7 +374,7 @@ def update_file_from_knowledge_by_id(
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
 
-    file = Files.get_file_by_id(form_data.file_id)
+    file = await run_in_threadpool(Files.get_file_by_id, form_data.file_id)
     if not file:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -373,13 +382,15 @@ def update_file_from_knowledge_by_id(
         )
 
     # Remove content from the vector database
-    VECTOR_DB_CLIENT.delete(
-        collection_name=knowledge.id, filter={"file_id": form_data.file_id}
+    await run_in_threadpool(
+        VECTOR_DB_CLIENT.delete,
+        collection_name=knowledge.id,
+        filter={"file_id": form_data.file_id},
     )
 
     # Add content to the vector database
     try:
-        process_file(
+        await process_file(
             request,
             ProcessFileForm(file_id=form_data.file_id, collection_name=id),
             user=user,
@@ -391,9 +402,10 @@ def update_file_from_knowledge_by_id(
         )
 
     if knowledge:
+        files = await run_in_threadpool(Knowledges.get_file_metadatas_by_id, knowledge.id)
         return KnowledgeFilesResponse(
             **knowledge.model_dump(),
-            files=Knowledges.get_file_metadatas_by_id(knowledge.id),
+            files=files,
         )
     else:
         raise HTTPException(
@@ -408,13 +420,13 @@ def update_file_from_knowledge_by_id(
 
 
 @router.post("/{id}/file/remove", response_model=Optional[KnowledgeFilesResponse])
-def remove_file_from_knowledge_by_id(
+async def remove_file_from_knowledge_by_id(
     id: str,
     form_data: KnowledgeFileIdForm,
     delete_file: bool = Query(True),
     user=Depends(get_verified_user),
 ):
-    knowledge = Knowledges.get_knowledge_by_id(id=id)
+    knowledge = await run_in_threadpool(Knowledges.get_knowledge_by_id, id=id)
     if not knowledge:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -431,25 +443,31 @@ def remove_file_from_knowledge_by_id(
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
 
-    file = Files.get_file_by_id(form_data.file_id)
+    file = await run_in_threadpool(Files.get_file_by_id, form_data.file_id)
     if not file:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
 
-    Knowledges.remove_file_from_knowledge_by_id(
-        knowledge_id=id, file_id=form_data.file_id
+    await run_in_threadpool(
+        Knowledges.remove_file_from_knowledge_by_id,
+        knowledge_id=id,
+        file_id=form_data.file_id,
     )
 
     # Remove content from the vector database
     try:
-        VECTOR_DB_CLIENT.delete(
-            collection_name=knowledge.id, filter={"file_id": form_data.file_id}
+        await run_in_threadpool(
+            VECTOR_DB_CLIENT.delete,
+            collection_name=knowledge.id,
+            filter={"file_id": form_data.file_id},
         )  # Remove by file_id first
 
-        VECTOR_DB_CLIENT.delete(
-            collection_name=knowledge.id, filter={"hash": file.hash}
+        await run_in_threadpool(
+            VECTOR_DB_CLIENT.delete,
+            collection_name=knowledge.id,
+            filter={"hash": file.hash},
         )  # Remove by hash as well in case of duplicates
     except Exception as e:
         log.debug("This was most likely caused by bypassing embedding processing")
@@ -460,20 +478,28 @@ def remove_file_from_knowledge_by_id(
         try:
             # Remove the file's collection from vector database
             file_collection = f"file-{form_data.file_id}"
-            if VECTOR_DB_CLIENT.has_collection(collection_name=file_collection):
-                VECTOR_DB_CLIENT.delete_collection(collection_name=file_collection)
+            has_collection = await run_in_threadpool(
+                VECTOR_DB_CLIENT.has_collection,
+                collection_name=file_collection,
+            )
+            if has_collection:
+                await run_in_threadpool(
+                    VECTOR_DB_CLIENT.delete_collection,
+                    collection_name=file_collection,
+                )
         except Exception as e:
             log.debug("This was most likely caused by bypassing embedding processing")
             log.debug(e)
             pass
 
         # Delete file from database
-        Files.delete_file_by_id(form_data.file_id)
+        await run_in_threadpool(Files.delete_file_by_id, form_data.file_id)
 
     if knowledge:
+        files = await run_in_threadpool(Knowledges.get_file_metadatas_by_id, knowledge.id)
         return KnowledgeFilesResponse(
             **knowledge.model_dump(),
-            files=Knowledges.get_file_metadatas_by_id(knowledge.id),
+            files=files,
         )
     else:
         raise HTTPException(
@@ -489,7 +515,7 @@ def remove_file_from_knowledge_by_id(
 
 @router.delete("/{id}/delete", response_model=bool)
 async def delete_knowledge_by_id(id: str, user=Depends(get_verified_user)):
-    knowledge = Knowledges.get_knowledge_by_id(id=id)
+    knowledge = await run_in_threadpool(Knowledges.get_knowledge_by_id, id=id)
     if not knowledge:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -509,7 +535,7 @@ async def delete_knowledge_by_id(id: str, user=Depends(get_verified_user)):
     log.info(f"Deleting knowledge base: {id} (name: {knowledge.name})")
 
     # Get all models
-    models = Models.get_all_models()
+    models = await run_in_threadpool(Models.get_all_models)
     log.info(f"Found {len(models)} models to check for knowledge base {id}")
 
     # Update models that reference this knowledge base
@@ -533,15 +559,18 @@ async def delete_knowledge_by_id(id: str, user=Depends(get_verified_user)):
                     access_control=model.access_control,
                     is_active=model.is_active,
                 )
-                Models.update_model_by_id(model.id, model_form)
+                await run_in_threadpool(Models.update_model_by_id, model.id, model_form)
 
     # Clean up vector DB
     try:
-        VECTOR_DB_CLIENT.delete_collection(collection_name=id)
+        await run_in_threadpool(
+            VECTOR_DB_CLIENT.delete_collection,
+            collection_name=id,
+        )
     except Exception as e:
         log.debug(e)
         pass
-    result = Knowledges.delete_knowledge_by_id(id=id)
+    result = await run_in_threadpool(Knowledges.delete_knowledge_by_id, id=id)
     return result
 
 
@@ -552,7 +581,7 @@ async def delete_knowledge_by_id(id: str, user=Depends(get_verified_user)):
 
 @router.post("/{id}/reset", response_model=Optional[KnowledgeResponse])
 async def reset_knowledge_by_id(id: str, user=Depends(get_verified_user)):
-    knowledge = Knowledges.get_knowledge_by_id(id=id)
+    knowledge = await run_in_threadpool(Knowledges.get_knowledge_by_id, id=id)
     if not knowledge:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -570,12 +599,15 @@ async def reset_knowledge_by_id(id: str, user=Depends(get_verified_user)):
         )
 
     try:
-        VECTOR_DB_CLIENT.delete_collection(collection_name=id)
+        await run_in_threadpool(
+            VECTOR_DB_CLIENT.delete_collection,
+            collection_name=id,
+        )
     except Exception as e:
         log.debug(e)
         pass
 
-    knowledge = Knowledges.reset_knowledge_by_id(id=id)
+    knowledge = await run_in_threadpool(Knowledges.reset_knowledge_by_id, id=id)
     return knowledge
 
 
@@ -594,7 +626,7 @@ async def add_files_to_knowledge_batch(
     """
     Add multiple files to a knowledge base
     """
-    knowledge = Knowledges.get_knowledge_by_id(id=id)
+    knowledge = await run_in_threadpool(Knowledges.get_knowledge_by_id, id=id)
     if not knowledge:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -615,7 +647,7 @@ async def add_files_to_knowledge_batch(
     log.info(f"files/batch/add - {len(form_data)} files")
     files: List[FileModel] = []
     for form in form_data:
-        file = Files.get_file_by_id(form.file_id)
+        file = await run_in_threadpool(Files.get_file_by_id, form.file_id)
         if not file:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -639,16 +671,22 @@ async def add_files_to_knowledge_batch(
     # Only add files that were successfully processed
     successful_file_ids = [r.file_id for r in result.results if r.status == "completed"]
     for file_id in successful_file_ids:
-        Knowledges.add_file_to_knowledge_by_id(
-            knowledge_id=id, file_id=file_id, user_id=user.id
+        await run_in_threadpool(
+            Knowledges.add_file_to_knowledge_by_id,
+            knowledge_id=id,
+            file_id=file_id,
+            user_id=user.id,
         )
+
+    # Get updated files list
+    files = await run_in_threadpool(Knowledges.get_file_metadatas_by_id, knowledge.id)
 
     # If there were any errors, include them in the response
     if result.errors:
         error_details = [f"{err.file_id}: {err.error}" for err in result.errors]
         return KnowledgeFilesResponse(
             **knowledge.model_dump(),
-            files=Knowledges.get_file_metadatas_by_id(knowledge.id),
+            files=files,
             warnings={
                 "message": "Some files failed to process",
                 "errors": error_details,
@@ -657,5 +695,5 @@ async def add_files_to_knowledge_batch(
 
     return KnowledgeFilesResponse(
         **knowledge.model_dump(),
-        files=Knowledges.get_file_metadatas_by_id(knowledge.id),
+        files=files,
     )

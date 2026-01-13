@@ -1230,7 +1230,133 @@ async def update_rag_config(
 ####################################
 
 
-def save_docs_to_vector_db(
+def _get_docs_info(docs: list[Document]) -> str:
+    """Helper function to extract document info for logging."""
+    docs_info = set()
+
+    # Trying to select relevant metadata identifying the document.
+    for doc in docs:
+        metadata = getattr(doc, "metadata", {})
+        doc_name = metadata.get("name", "")
+        if not doc_name:
+            doc_name = metadata.get("title", "")
+        if not doc_name:
+            doc_name = metadata.get("source", "")
+        if doc_name:
+            docs_info.add(doc_name)
+
+    return ", ".join(docs_info)
+
+
+def _split_documents(request: Request, docs: list[Document], split: bool) -> list[Document]:
+    """Helper function to split documents based on configuration."""
+    if not split:
+        return docs
+
+    if request.app.state.config.TEXT_SPLITTER in ["", "character"]:
+        text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=request.app.state.config.CHUNK_SIZE,
+            chunk_overlap=request.app.state.config.CHUNK_OVERLAP,
+            add_start_index=True,
+        )
+        return text_splitter.split_documents(docs)
+    elif request.app.state.config.TEXT_SPLITTER == "token":
+        log.info(
+            f"Using token text splitter: {request.app.state.config.TIKTOKEN_ENCODING_NAME}"
+        )
+
+        tiktoken.get_encoding(str(request.app.state.config.TIKTOKEN_ENCODING_NAME))
+        text_splitter = TokenTextSplitter(
+            encoding_name=str(request.app.state.config.TIKTOKEN_ENCODING_NAME),
+            chunk_size=request.app.state.config.CHUNK_SIZE,
+            chunk_overlap=request.app.state.config.CHUNK_OVERLAP,
+            add_start_index=True,
+        )
+        return text_splitter.split_documents(docs)
+    elif request.app.state.config.TEXT_SPLITTER == "markdown_header":
+        log.info("Using markdown header text splitter")
+
+        # Define headers to split on - covering most common markdown header levels
+        headers_to_split_on = [
+            ("#", "Header 1"),
+            ("##", "Header 2"),
+            ("###", "Header 3"),
+            ("####", "Header 4"),
+            ("#####", "Header 5"),
+            ("######", "Header 6"),
+        ]
+
+        markdown_splitter = MarkdownHeaderTextSplitter(
+            headers_to_split_on=headers_to_split_on,
+            strip_headers=False,  # Keep headers in content for context
+        )
+
+        md_split_docs = []
+        for doc in docs:
+            md_header_splits = markdown_splitter.split_text(doc.page_content)
+            text_splitter = RecursiveCharacterTextSplitter(
+                chunk_size=request.app.state.config.CHUNK_SIZE,
+                chunk_overlap=request.app.state.config.CHUNK_OVERLAP,
+                add_start_index=True,
+            )
+            md_header_splits = text_splitter.split_documents(md_header_splits)
+
+            # Convert back to Document objects, preserving original metadata
+            for split_chunk in md_header_splits:
+                headings_list = []
+                # Extract header values in order based on headers_to_split_on
+                for _, header_meta_key_name in headers_to_split_on:
+                    if header_meta_key_name in split_chunk.metadata:
+                        headings_list.append(
+                            split_chunk.metadata[header_meta_key_name]
+                        )
+
+                md_split_docs.append(
+                    Document(
+                        page_content=split_chunk.page_content,
+                        metadata={**doc.metadata, "headings": headings_list},
+                    )
+                )
+
+        return md_split_docs
+    else:
+        raise ValueError(ERROR_MESSAGES.DEFAULT("Invalid text splitter"))
+
+
+def _get_embedding_function_for_request(request: Request):
+    """Helper function to get the embedding function based on request config."""
+    return get_embedding_function(
+        request.app.state.config.RAG_EMBEDDING_ENGINE,
+        request.app.state.config.RAG_EMBEDDING_MODEL,
+        request.app.state.ef,
+        (
+            request.app.state.config.RAG_OPENAI_API_BASE_URL
+            if request.app.state.config.RAG_EMBEDDING_ENGINE == "openai"
+            else (
+                request.app.state.config.RAG_OLLAMA_BASE_URL
+                if request.app.state.config.RAG_EMBEDDING_ENGINE == "ollama"
+                else request.app.state.config.RAG_AZURE_OPENAI_BASE_URL
+            )
+        ),
+        (
+            request.app.state.config.RAG_OPENAI_API_KEY
+            if request.app.state.config.RAG_EMBEDDING_ENGINE == "openai"
+            else (
+                request.app.state.config.RAG_OLLAMA_API_KEY
+                if request.app.state.config.RAG_EMBEDDING_ENGINE == "ollama"
+                else request.app.state.config.RAG_AZURE_OPENAI_API_KEY
+            )
+        ),
+        request.app.state.config.RAG_EMBEDDING_BATCH_SIZE,
+        azure_api_version=(
+            request.app.state.config.RAG_AZURE_OPENAI_API_VERSION
+            if request.app.state.config.RAG_EMBEDDING_ENGINE == "azure_openai"
+            else None
+        ),
+    )
+
+
+async def save_docs_to_vector_db(
     request: Request,
     docs,
     collection_name,
@@ -1240,27 +1366,15 @@ def save_docs_to_vector_db(
     add: bool = False,
     user=None,
 ) -> bool:
-    def _get_docs_info(docs: list[Document]) -> str:
-        docs_info = set()
-
-        # Trying to select relevant metadata identifying the document.
-        for doc in docs:
-            metadata = getattr(doc, "metadata", {})
-            doc_name = metadata.get("name", "")
-            if not doc_name:
-                doc_name = metadata.get("title", "")
-            if not doc_name:
-                doc_name = metadata.get("source", "")
-            if doc_name:
-                docs_info.add(doc_name)
-
-        return ", ".join(docs_info)
-
+    """
+    Async implementation of save_docs_to_vector_db.
+    Generates embeddings async, then runs DB operations in thread pool.
+    """
     log.debug(
         f"save_docs_to_vector_db: document {_get_docs_info(docs)} {collection_name}"
     )
 
-    # Check if entries with the same hash (metadata.hash) already exist
+    # Check if entries with the same hash (metadata.hash) already exist (fast check)
     if metadata and "hash" in metadata:
         result = VECTOR_DB_CLIENT.query(
             collection_name=collection_name,
@@ -1273,76 +1387,13 @@ def save_docs_to_vector_db(
                 log.info(f"Document with hash {metadata['hash']} already exists")
                 raise ValueError(ERROR_MESSAGES.DUPLICATE_CONTENT)
 
-    if split:
-        if request.app.state.config.TEXT_SPLITTER in ["", "character"]:
-            text_splitter = RecursiveCharacterTextSplitter(
-                chunk_size=request.app.state.config.CHUNK_SIZE,
-                chunk_overlap=request.app.state.config.CHUNK_OVERLAP,
-                add_start_index=True,
-            )
-            docs = text_splitter.split_documents(docs)
-        elif request.app.state.config.TEXT_SPLITTER == "token":
-            log.info(
-                f"Using token text splitter: {request.app.state.config.TIKTOKEN_ENCODING_NAME}"
-            )
+    # Split documents (may be CPU-bound, so check if we should use thread pool)
+    # For now, we'll do it synchronously since it's usually fast
 
-            tiktoken.get_encoding(str(request.app.state.config.TIKTOKEN_ENCODING_NAME))
-            text_splitter = TokenTextSplitter(
-                encoding_name=str(request.app.state.config.TIKTOKEN_ENCODING_NAME),
-                chunk_size=request.app.state.config.CHUNK_SIZE,
-                chunk_overlap=request.app.state.config.CHUNK_OVERLAP,
-                add_start_index=True,
-            )
-            docs = text_splitter.split_documents(docs)
-        elif request.app.state.config.TEXT_SPLITTER == "markdown_header":
-            log.info("Using markdown header text splitter")
-
-            # Define headers to split on - covering most common markdown header levels
-            headers_to_split_on = [
-                ("#", "Header 1"),
-                ("##", "Header 2"),
-                ("###", "Header 3"),
-                ("####", "Header 4"),
-                ("#####", "Header 5"),
-                ("######", "Header 6"),
-            ]
-
-            markdown_splitter = MarkdownHeaderTextSplitter(
-                headers_to_split_on=headers_to_split_on,
-                strip_headers=False,  # Keep headers in content for context
-            )
-
-            md_split_docs = []
-            for doc in docs:
-                md_header_splits = markdown_splitter.split_text(doc.page_content)
-                text_splitter = RecursiveCharacterTextSplitter(
-                    chunk_size=request.app.state.config.CHUNK_SIZE,
-                    chunk_overlap=request.app.state.config.CHUNK_OVERLAP,
-                    add_start_index=True,
-                )
-                md_header_splits = text_splitter.split_documents(md_header_splits)
-
-                # Convert back to Document objects, preserving original metadata
-                for split_chunk in md_header_splits:
-                    headings_list = []
-                    # Extract header values in order based on headers_to_split_on
-                    for _, header_meta_key_name in headers_to_split_on:
-                        if header_meta_key_name in split_chunk.metadata:
-                            headings_list.append(
-                                split_chunk.metadata[header_meta_key_name]
-                            )
-
-                    md_split_docs.append(
-                        Document(
-                            page_content=split_chunk.page_content,
-                            metadata={**doc.metadata, "headings": headings_list},
-                        )
-                    )
-
-            docs = md_split_docs
-        else:
-            raise ValueError(ERROR_MESSAGES.DEFAULT("Invalid text splitter"))
-
+    log.info(f"🔍 Antes split: {len(docs)} docs")
+    docs = _split_documents(request, docs, split)
+    log.info(f"🔍 Após split: {len(docs)} docs")
+    
     if len(docs) == 0:
         raise ValueError(ERROR_MESSAGES.EMPTY_CONTENT)
 
@@ -1359,81 +1410,89 @@ def save_docs_to_vector_db(
         for doc in docs
     ]
 
-    try:
-        if VECTOR_DB_CLIENT.has_collection(collection_name=collection_name):
-            log.info(f"collection {collection_name} already exists")
+    # Check collection status (fast DB operation, no need for thread pool)
+    has_collection = VECTOR_DB_CLIENT.has_collection(collection_name=collection_name)
+    
+    if has_collection:
+        log.info(f"collection {collection_name} already exists")
 
-            if overwrite:
-                VECTOR_DB_CLIENT.delete_collection(collection_name=collection_name)
-                log.info(f"deleting existing collection {collection_name}")
-            elif add is False:
-                log.info(
-                    f"collection {collection_name} already exists, overwrite is False and add is False"
-                )
-                return True
-
-        log.info(f"generating embeddings for {collection_name}")
-        embedding_function = get_embedding_function(
-            request.app.state.config.RAG_EMBEDDING_ENGINE,
-            request.app.state.config.RAG_EMBEDDING_MODEL,
-            request.app.state.ef,
-            (
-                request.app.state.config.RAG_OPENAI_API_BASE_URL
-                if request.app.state.config.RAG_EMBEDDING_ENGINE == "openai"
-                else (
-                    request.app.state.config.RAG_OLLAMA_BASE_URL
-                    if request.app.state.config.RAG_EMBEDDING_ENGINE == "ollama"
-                    else request.app.state.config.RAG_AZURE_OPENAI_BASE_URL
-                )
-            ),
-            (
-                request.app.state.config.RAG_OPENAI_API_KEY
-                if request.app.state.config.RAG_EMBEDDING_ENGINE == "openai"
-                else (
-                    request.app.state.config.RAG_OLLAMA_API_KEY
-                    if request.app.state.config.RAG_EMBEDDING_ENGINE == "ollama"
-                    else request.app.state.config.RAG_AZURE_OPENAI_API_KEY
-                )
-            ),
-            request.app.state.config.RAG_EMBEDDING_BATCH_SIZE,
-            azure_api_version=(
-                request.app.state.config.RAG_AZURE_OPENAI_API_VERSION
-                if request.app.state.config.RAG_EMBEDDING_ENGINE == "azure_openai"
-                else None
-            ),
-        )
-
-        # Run async embedding in sync context
-        embeddings = asyncio.run(
-            embedding_function(
-                list(map(lambda x: x.replace("\n", " "), texts)),
-                prefix=RAG_EMBEDDING_CONTENT_PREFIX,
-                user=user,
+        if overwrite:
+            VECTOR_DB_CLIENT.delete_collection(collection_name=collection_name)
+            log.info(f"deleting existing collection {collection_name}")
+        elif add is False:
+            log.info(
+                f"collection {collection_name} already exists, overwrite is False and add is False"
             )
+            return True
+
+    # Generate embeddings async (this is the async part)
+    log.info(f"generating embeddings for {collection_name}")
+    embedding_function = _get_embedding_function_for_request(request)
+    embeddings = await embedding_function(
+        list(map(lambda x: x.replace("\n", " "), texts)),
+        prefix=RAG_EMBEDDING_CONTENT_PREFIX,
+        user=user,
+    )
+    log.info(f"embeddings generated {len(embeddings)} for {len(texts)} items")
+
+    # Prepare items
+    items = [
+        {
+            "id": str(uuid.uuid4()),
+            "text": text,
+            "vector": embeddings[idx],
+            "metadata": metadatas[idx],
+        }
+        for idx, text in enumerate(texts)
+    ]
+
+    # Insert into vector DB (may be slow for large batches, use thread pool conditionally)
+    from fastapi.concurrency import run_in_threadpool
+    
+    if len(items) > 100:  # Large batch, use thread pool
+        log.info(f"adding {len(items)} items to collection {collection_name} (large batch, using thread pool)")
+        await run_in_threadpool(
+            VECTOR_DB_CLIENT.insert,
+            collection_name=collection_name,
+            items=items,
         )
-        log.info(f"embeddings generated {len(embeddings)} for {len(texts)} items")
-
-        items = [
-            {
-                "id": str(uuid.uuid4()),
-                "text": text,
-                "vector": embeddings[idx],
-                "metadata": metadatas[idx],
-            }
-            for idx, text in enumerate(texts)
-        ]
-
-        log.info(f"adding to collection {collection_name}")
+    else:  # Small batch, direct call
+        log.info(f"adding {len(items)} items to collection {collection_name}")
         VECTOR_DB_CLIENT.insert(
             collection_name=collection_name,
             items=items,
         )
 
-        log.info(f"added {len(items)} items to collection {collection_name}")
-        return True
-    except Exception as e:
-        log.exception(e)
-        raise e
+    log.info(f"added {len(items)} items to collection {collection_name}")
+    return True
+
+
+def save_docs_to_vector_db_sync(
+    request: Request,
+    docs,
+    collection_name,
+    metadata: Optional[dict] = None,
+    overwrite: bool = False,
+    split: bool = True,
+    add: bool = False,
+    user=None,
+) -> bool:
+    """
+    Sync wrapper for save_docs_to_vector_db for backward compatibility.
+    This runs the async function in a new event loop.
+    """
+    return asyncio.run(
+        save_docs_to_vector_db(
+            request=request,
+            docs=docs,
+            collection_name=collection_name,
+            metadata=metadata,
+            overwrite=overwrite,
+            split=split,
+            add=add,
+            user=user,
+        )
+    )
 
 
 class ProcessFileForm(BaseModel):
@@ -1442,77 +1501,96 @@ class ProcessFileForm(BaseModel):
     collection_name: Optional[str] = None
 
 
+# Semaphore to limit concurrent file processing (prevents resource exhaustion)
+# Increased from 3 to 10 to reduce bottleneck while still preventing overload
+FILE_PROCESSING_SEMAPHORE = asyncio.Semaphore(10)
+
+
+def _create_loader_from_request(request: Request, user) -> Loader:
+    """Helper function to create a Loader instance from request config."""
+    return Loader(
+        engine=request.app.state.config.CONTENT_EXTRACTION_ENGINE,
+        user=user,
+        DATALAB_MARKER_API_KEY=request.app.state.config.DATALAB_MARKER_API_KEY,
+        DATALAB_MARKER_API_BASE_URL=request.app.state.config.DATALAB_MARKER_API_BASE_URL,
+        DATALAB_MARKER_ADDITIONAL_CONFIG=request.app.state.config.DATALAB_MARKER_ADDITIONAL_CONFIG,
+        DATALAB_MARKER_SKIP_CACHE=request.app.state.config.DATALAB_MARKER_SKIP_CACHE,
+        DATALAB_MARKER_FORCE_OCR=request.app.state.config.DATALAB_MARKER_FORCE_OCR,
+        DATALAB_MARKER_PAGINATE=request.app.state.config.DATALAB_MARKER_PAGINATE,
+        DATALAB_MARKER_STRIP_EXISTING_OCR=request.app.state.config.DATALAB_MARKER_STRIP_EXISTING_OCR,
+        DATALAB_MARKER_DISABLE_IMAGE_EXTRACTION=request.app.state.config.DATALAB_MARKER_DISABLE_IMAGE_EXTRACTION,
+        DATALAB_MARKER_FORMAT_LINES=request.app.state.config.DATALAB_MARKER_FORMAT_LINES,
+        DATALAB_MARKER_USE_LLM=request.app.state.config.DATALAB_MARKER_USE_LLM,
+        DATALAB_MARKER_OUTPUT_FORMAT=request.app.state.config.DATALAB_MARKER_OUTPUT_FORMAT,
+        EXTERNAL_DOCUMENT_LOADER_URL=request.app.state.config.EXTERNAL_DOCUMENT_LOADER_URL,
+        EXTERNAL_DOCUMENT_LOADER_API_KEY=request.app.state.config.EXTERNAL_DOCUMENT_LOADER_API_KEY,
+        TIKA_SERVER_URL=request.app.state.config.TIKA_SERVER_URL,
+        DOCLING_SERVER_URL=request.app.state.config.DOCLING_SERVER_URL,
+        DOCLING_API_KEY=request.app.state.config.DOCLING_API_KEY,
+        DOCLING_PARAMS=request.app.state.config.DOCLING_PARAMS,
+        PDF_EXTRACT_IMAGES=request.app.state.config.PDF_EXTRACT_IMAGES,
+        DOCUMENT_INTELLIGENCE_ENDPOINT=request.app.state.config.DOCUMENT_INTELLIGENCE_ENDPOINT,
+        DOCUMENT_INTELLIGENCE_KEY=request.app.state.config.DOCUMENT_INTELLIGENCE_KEY,
+        DOCUMENT_INTELLIGENCE_MODEL=request.app.state.config.DOCUMENT_INTELLIGENCE_MODEL,
+        MISTRAL_OCR_API_BASE_URL=request.app.state.config.MISTRAL_OCR_API_BASE_URL,
+        MISTRAL_OCR_API_KEY=request.app.state.config.MISTRAL_OCR_API_KEY,
+        MINERU_API_MODE=request.app.state.config.MINERU_API_MODE,
+        MINERU_API_URL=request.app.state.config.MINERU_API_URL,
+        MINERU_API_KEY=request.app.state.config.MINERU_API_KEY,
+        MINERU_PARAMS=request.app.state.config.MINERU_PARAMS,
+    )
+
+
 @router.post("/process/file")
-def process_file(
+async def process_file(
     request: Request,
     form_data: ProcessFileForm,
     user=Depends(get_verified_user),
 ):
     """
     Process a file and save its content to the vector database.
+    This is the async version that uses a semaphore to limit concurrent processing.
+    
+    NOTE: DB operations are kept synchronous as they're fast and asyncio.to_thread
+    overhead would be counterproductive. Only heavy I/O (file loading) uses async.
     """
-    if user.role == "admin":
-        file = Files.get_file_by_id(form_data.file_id)
-    else:
-        file = Files.get_file_by_id_and_user_id(form_data.file_id, user.id)
+    # Use semaphore to limit concurrent file processing
+    log.info(f"🔍 Iniciando - file_id={form_data.file_id}")
+    async with FILE_PROCESSING_SEMAPHORE:
+        # DB queries are fast, no need for asyncio.to_thread
+        if user.role == "admin":
+            file = Files.get_file_by_id(form_data.file_id)
 
-    if file:
-        try:
+            log.info(f"🔍 Arquivo: {file.filename}, path={file.path}")
+        else:
+            file = Files.get_file_by_id_and_user_id(form_data.file_id, user.id)
 
-            collection_name = form_data.collection_name
 
-            if collection_name is None:
-                collection_name = f"file-{file.id}"
+        if file:
+            try:
+                collection_name = form_data.collection_name
 
-            if form_data.content:
-                # Update the content in the file
-                # Usage: /files/{file_id}/data/content/update, /files/ (audio file upload pipeline)
+                if collection_name is None:
+                    collection_name = f"file-{file.id}"
 
-                try:
-                    # /files/{file_id}/data/content/update
-                    VECTOR_DB_CLIENT.delete_collection(
-                        collection_name=f"file-{file.id}"
-                    )
-                except:
-                    # Audio file upload pipeline
-                    pass
+                if form_data.content:
+                    # Update the content in the file
+                    # Usage: /files/{file_id}/data/content/update, /files/ (audio file upload pipeline)
 
-                docs = [
-                    Document(
-                        page_content=form_data.content.replace("<br/>", "\n"),
-                        metadata={
-                            **file.meta,
-                            "name": file.filename,
-                            "created_by": file.user_id,
-                            "file_id": file.id,
-                            "source": file.filename,
-                        },
-                    )
-                ]
-
-                text_content = form_data.content
-            elif form_data.collection_name:
-                # Check if the file has already been processed and save the content
-                # Usage: /knowledge/{id}/file/add, /knowledge/{id}/file/update
-
-                result = VECTOR_DB_CLIENT.query(
-                    collection_name=f"file-{file.id}", filter={"file_id": file.id}
-                )
-
-                if result is not None and len(result.ids[0]) > 0:
-                    docs = [
-                        Document(
-                            page_content=result.documents[0][idx],
-                            metadata=result.metadatas[0][idx],
+                    try:
+                        # /files/{file_id}/data/content/update
+                        VECTOR_DB_CLIENT.delete_collection(
+                            collection_name=f"file-{file.id}"
                         )
-                        for idx, id in enumerate(result.ids[0])
-                    ]
-                else:
+                    except:
+                        # Audio file upload pipeline
+                        pass
+
                     docs = [
                         Document(
-                            page_content=file.data.get("content", ""),
+                            page_content=form_data.content.replace("<br/>", "\n"),
                             metadata={
-                                **file.meta,
+                                **(file.meta or {}),
                                 "name": file.filename,
                                 "created_by": file.user_id,
                                 "file_id": file.id,
@@ -1521,154 +1599,162 @@ def process_file(
                         )
                     ]
 
-                text_content = file.data.get("content", "")
-            else:
-                # Process the file and save the content
-                # Usage: /files/
-                file_path = file.path
-                if file_path:
-                    file_path = Storage.get_file(file_path)
-                    loader = Loader(
-                        engine=request.app.state.config.CONTENT_EXTRACTION_ENGINE,
-                        user=user,
-                        DATALAB_MARKER_API_KEY=request.app.state.config.DATALAB_MARKER_API_KEY,
-                        DATALAB_MARKER_API_BASE_URL=request.app.state.config.DATALAB_MARKER_API_BASE_URL,
-                        DATALAB_MARKER_ADDITIONAL_CONFIG=request.app.state.config.DATALAB_MARKER_ADDITIONAL_CONFIG,
-                        DATALAB_MARKER_SKIP_CACHE=request.app.state.config.DATALAB_MARKER_SKIP_CACHE,
-                        DATALAB_MARKER_FORCE_OCR=request.app.state.config.DATALAB_MARKER_FORCE_OCR,
-                        DATALAB_MARKER_PAGINATE=request.app.state.config.DATALAB_MARKER_PAGINATE,
-                        DATALAB_MARKER_STRIP_EXISTING_OCR=request.app.state.config.DATALAB_MARKER_STRIP_EXISTING_OCR,
-                        DATALAB_MARKER_DISABLE_IMAGE_EXTRACTION=request.app.state.config.DATALAB_MARKER_DISABLE_IMAGE_EXTRACTION,
-                        DATALAB_MARKER_FORMAT_LINES=request.app.state.config.DATALAB_MARKER_FORMAT_LINES,
-                        DATALAB_MARKER_USE_LLM=request.app.state.config.DATALAB_MARKER_USE_LLM,
-                        DATALAB_MARKER_OUTPUT_FORMAT=request.app.state.config.DATALAB_MARKER_OUTPUT_FORMAT,
-                        EXTERNAL_DOCUMENT_LOADER_URL=request.app.state.config.EXTERNAL_DOCUMENT_LOADER_URL,
-                        EXTERNAL_DOCUMENT_LOADER_API_KEY=request.app.state.config.EXTERNAL_DOCUMENT_LOADER_API_KEY,
-                        TIKA_SERVER_URL=request.app.state.config.TIKA_SERVER_URL,
-                        DOCLING_SERVER_URL=request.app.state.config.DOCLING_SERVER_URL,
-                        DOCLING_API_KEY=request.app.state.config.DOCLING_API_KEY,
-                        DOCLING_PARAMS=request.app.state.config.DOCLING_PARAMS,
-                        PDF_EXTRACT_IMAGES=request.app.state.config.PDF_EXTRACT_IMAGES,
-                        DOCUMENT_INTELLIGENCE_ENDPOINT=request.app.state.config.DOCUMENT_INTELLIGENCE_ENDPOINT,
-                        DOCUMENT_INTELLIGENCE_KEY=request.app.state.config.DOCUMENT_INTELLIGENCE_KEY,
-                        DOCUMENT_INTELLIGENCE_MODEL=request.app.state.config.DOCUMENT_INTELLIGENCE_MODEL,
-                        MISTRAL_OCR_API_BASE_URL=request.app.state.config.MISTRAL_OCR_API_BASE_URL,
-                        MISTRAL_OCR_API_KEY=request.app.state.config.MISTRAL_OCR_API_KEY,
-                        MINERU_API_MODE=request.app.state.config.MINERU_API_MODE,
-                        MINERU_API_URL=request.app.state.config.MINERU_API_URL,
-                        MINERU_API_KEY=request.app.state.config.MINERU_API_KEY,
-                        MINERU_PARAMS=request.app.state.config.MINERU_PARAMS,
-                    )
-                    docs = loader.load(
-                        file.filename, file.meta.get("content_type"), file_path
+                    text_content = form_data.content
+                elif form_data.collection_name:
+                    # Check if the file has already been processed and save the content
+                    # Usage: /knowledge/{id}/file/add, /knowledge/{id}/file/update
+
+                    result = VECTOR_DB_CLIENT.query(
+                        collection_name=f"file-{file.id}",
+                        filter={"file_id": file.id}
                     )
 
-                    docs = [
-                        Document(
-                            page_content=doc.page_content,
-                            metadata={
-                                **filter_metadata(doc.metadata),
-                                "name": file.filename,
-                                "created_by": file.user_id,
-                                "file_id": file.id,
-                                "source": file.filename,
-                            },
-                        )
-                        for doc in docs
-                    ]
-                else:
-                    docs = [
-                        Document(
-                            page_content=file.data.get("content", ""),
-                            metadata={
-                                **file.meta,
-                                "name": file.filename,
-                                "created_by": file.user_id,
-                                "file_id": file.id,
-                                "source": file.filename,
-                            },
-                        )
-                    ]
-                text_content = " ".join([doc.page_content for doc in docs])
-
-            log.debug(f"text_content: {text_content}")
-            Files.update_file_data_by_id(
-                file.id,
-                {"content": text_content},
-            )
-            hash = calculate_sha256_string(text_content)
-            Files.update_file_hash_by_id(file.id, hash)
-
-            if request.app.state.config.BYPASS_EMBEDDING_AND_RETRIEVAL:
-                Files.update_file_data_by_id(file.id, {"status": "completed"})
-                return {
-                    "status": True,
-                    "collection_name": None,
-                    "filename": file.filename,
-                    "content": text_content,
-                }
-            else:
-                try:
-                    result = save_docs_to_vector_db(
-                        request,
-                        docs=docs,
-                        collection_name=collection_name,
-                        metadata={
-                            "file_id": file.id,
-                            "name": file.filename,
-                            "hash": hash,
-                        },
-                        add=(True if form_data.collection_name else False),
-                        user=user,
-                    )
-                    log.info(f"added {len(docs)} items to collection {collection_name}")
-
-                    if result:
-                        Files.update_file_metadata_by_id(
-                            file.id,
-                            {
-                                "collection_name": collection_name,
-                            },
-                        )
-
-                        Files.update_file_data_by_id(
-                            file.id,
-                            {"status": "completed"},
-                        )
-
-                        return {
-                            "status": True,
-                            "collection_name": collection_name,
-                            "filename": file.filename,
-                            "content": text_content,
-                        }
+                    if result is not None and len(result.ids[0]) > 0:
+                        docs = [
+                            Document(
+                                page_content=result.documents[0][idx],
+                                metadata=result.metadatas[0][idx],
+                            )
+                            for idx, id in enumerate(result.ids[0])
+                        ]
                     else:
-                        raise Exception("Error saving document to vector database")
-                except Exception as e:
-                    raise e
+                        docs = [
+                            Document(
+                                page_content=(file.data or {}).get("content", ""),
+                                metadata={
+                                    **(file.meta or {}),
+                                    "name": file.filename,
+                                    "created_by": file.user_id,
+                                    "file_id": file.id,
+                                    "source": file.filename,
+                                },
+                            )
+                        ]
 
-        except Exception as e:
-            log.exception(e)
-            Files.update_file_data_by_id(
-                file.id,
-                {"status": "failed"},
+                    text_content = (file.data or {}).get("content", "")
+                else:
+                    # Process the file and save the content
+                    # Usage: /files/
+                    file_path = file.path
+                    if file_path:
+                        # Storage.get_file may involve I/O, keep in thread
+                        file_path = await asyncio.to_thread(Storage.get_file, file_path)
+
+                        log.info(f"🔍 File path: {file_path}, size: {os.path.getsize(file_path)} bytes")
+                        loader = _create_loader_from_request(request, user)
+
+                        log.info(f"🔍 Loader type: {type(loader).__name__}, engine: {loader.engine}")
+                        # Use async loader method (this is the heavy operation)
+                        docs = await loader.aload(
+                            file.filename, (file.meta or {}).get("content_type"), file_path
+                        )
+
+                        docs = [
+                            Document(
+                                page_content=doc.page_content,
+                                metadata={
+                                    **filter_metadata(doc.metadata),
+                                    "name": file.filename,
+                                    "created_by": file.user_id,
+                                    "file_id": file.id,
+                                    "source": file.filename,
+                                },
+                            )
+                            for doc in docs
+                        ]
+                    else:
+                        docs = [
+                            Document(
+                                page_content=(file.data or {}).get("content", ""),
+                                metadata={
+                                    **(file.meta or {}),
+                                    "name": file.filename,
+                                    "created_by": file.user_id,
+                                    "file_id": file.id,
+                                    "source": file.filename,
+                                },
+                            )
+                        ]
+                    text_content = " ".join([doc.page_content for doc in docs])
+
+                log.debug(f"text_content: {text_content}")
+                # Fast DB updates, no need for thread
+                Files.update_file_data_by_id(
+                    file.id,
+                    {"content": text_content},
+                )
+                hash = calculate_sha256_string(text_content)
+                Files.update_file_hash_by_id(file.id, hash)
+
+                if request.app.state.config.BYPASS_EMBEDDING_AND_RETRIEVAL:
+                    Files.update_file_data_by_id(file.id, {"status": "completed"})
+                    return {
+                        "status": True,
+                        "collection_name": None,
+                        "filename": file.filename,
+                        "content": text_content,
+                    }
+                else:
+                    try:
+                        # Use async save_docs_to_vector_db
+                        result = await save_docs_to_vector_db(
+                            request,
+                            docs=docs,
+                            collection_name=collection_name,
+                            metadata={
+                                "file_id": file.id,
+                                "name": file.filename,
+                                "hash": hash,
+                            },
+                            add=(True if form_data.collection_name else False),
+                            user=user,
+                        )
+                        log.info(f"added {len(docs)} items to collection {collection_name}")
+
+                        if result:
+                            Files.update_file_metadata_by_id(
+                                file.id,
+                                {"collection_name": collection_name},
+                            )
+
+                            Files.update_file_data_by_id(
+                                file.id,
+                                {"status": "completed"},
+                            )
+
+                            return {
+                                "status": True,
+                                "collection_name": collection_name,
+                                "filename": file.filename,
+                                "content": text_content,
+                            }
+                        else:
+                            raise Exception("Error saving document to vector database")
+                    except Exception as e:
+                        raise e
+
+            except Exception as e:
+                log.exception(e)
+                Files.update_file_data_by_id(
+                    file.id,
+                    {"status": "failed"},
+                )
+
+                if "No pandoc was found" in str(e):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=ERROR_MESSAGES.PANDOC_NOT_INSTALLED,
+                    )
+                else:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=str(e),
+                    )
+
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND
             )
-
-            if "No pandoc was found" in str(e):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=ERROR_MESSAGES.PANDOC_NOT_INSTALLED,
-                )
-            else:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=str(e),
-                )
-
-    else:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND
-        )
 
 
 class ProcessTextForm(BaseModel):
@@ -1696,8 +1782,8 @@ async def process_text(
     text_content = form_data.content
     log.debug(f"text_content: {text_content}")
 
-    result = await run_in_threadpool(
-        save_docs_to_vector_db, request, docs, collection_name, user=user
+    result = await save_docs_to_vector_db(
+        request, docs, collection_name, user=user
     )
     if result:
         return {
@@ -1728,8 +1814,7 @@ async def process_web(
         log.debug(f"text_content: {content}")
 
         if not request.app.state.config.BYPASS_WEB_SEARCH_EMBEDDING_AND_RETRIEVAL:
-            await run_in_threadpool(
-                save_docs_to_vector_db,
+            await save_docs_to_vector_db(
                 request,
                 docs,
                 collection_name,
@@ -2162,8 +2247,7 @@ async def process_web_search(
             )
 
             try:
-                await run_in_threadpool(
-                    save_docs_to_vector_db,
+                await save_docs_to_vector_db(
                     request,
                     docs,
                     collection_name,
@@ -2441,12 +2525,12 @@ async def process_files_batch(
 
     for file in form_data.files:
         try:
-            text_content = file.data.get("content", "")
+            text_content = (file.data or {}).get("content", "")
             docs: List[Document] = [
                 Document(
                     page_content=text_content.replace("<br/>", "\n"),
                     metadata={
-                        **file.meta,
+                        **(file.meta or {}),
                         "name": file.filename,
                         "created_by": file.user_id,
                         "file_id": file.id,
@@ -2476,8 +2560,7 @@ async def process_files_batch(
     # Save all documents in one batch
     if all_docs:
         try:
-            await run_in_threadpool(
-                save_docs_to_vector_db,
+            await save_docs_to_vector_db(
                 request,
                 all_docs,
                 collection_name,
@@ -2485,7 +2568,7 @@ async def process_files_batch(
                 user=user,
             )
 
-            # Update all files with collection name
+            # Update all files with collection name (fast DB operations)
             for file_update, file_result in zip(file_updates, file_results):
                 Files.update_file_by_id(id=file_result.file_id, form_data=file_update)
                 file_result.status = "completed"

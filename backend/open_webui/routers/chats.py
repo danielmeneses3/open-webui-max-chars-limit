@@ -19,6 +19,7 @@ from open_webui.config import ENABLE_ADMIN_CHAT_ACCESS, ENABLE_ADMIN_EXPORT
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import SRC_LOG_LEVELS
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 
@@ -37,7 +38,7 @@ router = APIRouter()
 
 @router.get("/", response_model=list[ChatTitleIdResponse])
 @router.get("/list", response_model=list[ChatTitleIdResponse])
-def get_session_user_chat_list(
+async def get_session_user_chat_list(
     user=Depends(get_verified_user),
     page: Optional[int] = None,
     include_pinned: Optional[bool] = False,
@@ -48,7 +49,8 @@ def get_session_user_chat_list(
             limit = 60
             skip = (page - 1) * limit
 
-            return Chats.get_chat_title_id_list_by_user_id(
+            return await run_in_threadpool(
+                Chats.get_chat_title_id_list_by_user_id,
                 user.id,
                 include_folders=include_folders,
                 include_pinned=include_pinned,
@@ -56,8 +58,11 @@ def get_session_user_chat_list(
                 limit=limit,
             )
         else:
-            return Chats.get_chat_title_id_list_by_user_id(
-                user.id, include_folders=include_folders, include_pinned=include_pinned
+            return await run_in_threadpool(
+                Chats.get_chat_title_id_list_by_user_id,
+                user.id,
+                include_folders=include_folders,
+                include_pinned=include_pinned,
             )
     except Exception as e:
         log.exception(e)
@@ -165,7 +170,7 @@ async def import_chats(form_data: ChatsImportForm, user=Depends(get_verified_use
 
 
 @router.get("/search", response_model=list[ChatTitleIdResponse])
-def search_user_chats(
+async def search_user_chats(
     text: str, page: Optional[int] = None, user=Depends(get_verified_user)
 ):
     if page is None:
@@ -174,21 +179,29 @@ def search_user_chats(
     limit = 60
     skip = (page - 1) * limit
 
-    chat_list = [
-        ChatTitleIdResponse(**chat.model_dump())
-        for chat in Chats.get_chats_by_user_id_and_search_text(
-            user.id, text, skip=skip, limit=limit
+    chats = await run_in_threadpool(
+        Chats.get_chats_by_user_id_and_search_text,
+        user.id,
+        text,
+        skip=skip,
+        limit=limit,
         )
-    ]
+
+    chat_list = [ChatTitleIdResponse(**chat.model_dump()) for chat in chats]
 
     # Delete tag if no chat is found
     words = text.strip().split(" ")
     if page == 1 and len(words) == 1 and words[0].startswith("tag:"):
         tag_id = words[0].replace("tag:", "")
         if len(chat_list) == 0:
-            if Tags.get_tag_by_name_and_user_id(tag_id, user.id):
+            tag = await run_in_threadpool(
+                Tags.get_tag_by_name_and_user_id, tag_id, user.id
+            )
+            if tag:
                 log.debug(f"deleting tag: {tag_id}")
-                Tags.delete_tag_by_name_and_user_id(tag_id, user.id)
+                await run_in_threadpool(
+                    Tags.delete_tag_by_name_and_user_id, tag_id, user.id
+                )
 
     return chat_list
 
@@ -333,15 +346,15 @@ async def get_archived_session_user_chat_list(
     if direction:
         filter["direction"] = direction
 
-    chat_list = [
-        ChatTitleIdResponse(**chat.model_dump())
-        for chat in Chats.get_archived_chat_list_by_user_id(
+    chats = await run_in_threadpool(
+        Chats.get_archived_chat_list_by_user_id,
             user.id,
             filter=filter,
             skip=skip,
             limit=limit,
         )
-    ]
+
+    chat_list = [ChatTitleIdResponse(**chat.model_dump()) for chat in chats]
 
     return chat_list
 
@@ -426,7 +439,9 @@ async def get_user_chat_list_by_tag_name(
 
 @router.get("/{id}", response_model=Optional[ChatResponse])
 async def get_chat_by_id(id: str, user=Depends(get_verified_user)):
-    chat = Chats.get_chat_by_id_and_user_id(id, user.id)
+    chat = await run_in_threadpool(
+        Chats.get_chat_by_id_and_user_id, id, user.id
+    )
 
     if chat:
         return ChatResponse(**chat.model_dump())

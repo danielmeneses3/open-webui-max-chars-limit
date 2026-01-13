@@ -3,6 +3,14 @@ import logging
 import ftfy
 import sys
 import json
+import csv
+import asyncio
+import aiohttp
+import aiofiles
+
+# Increase CSV field size limit to handle large fields (e.g., long chat messages)
+# Default is 131072 (128KB), we increase to 10MB
+csv.field_size_limit(10 * 1024 * 1024)
 
 from azure.identity import DefaultAzureCredential
 from langchain_community.document_loaders import (
@@ -130,6 +138,39 @@ class TikaLoader:
         else:
             raise Exception(f"Error calling Tika: {r.reason}")
 
+    async def aload(self) -> list[Document]:
+        """Async version of load() using aiohttp and aiofiles."""
+        async with aiofiles.open(self.file_path, "rb") as f:
+            data = await f.read()
+
+        if self.mime_type is not None:
+            headers = {"Content-Type": self.mime_type}
+        else:
+            headers = {}
+
+        if self.extract_images == True:
+            headers["X-Tika-PDFextractInlineImages"] = "true"
+
+        endpoint = self.url
+        if not endpoint.endswith("/"):
+            endpoint += "/"
+        endpoint += "tika/text"
+
+        async with aiohttp.ClientSession() as session:
+            async with session.put(endpoint, data=data, headers=headers) as r:
+                if r.ok:
+                    raw_metadata = await r.json()
+                    text = raw_metadata.get("X-TIKA:content", "<No text content found>").strip()
+
+                    if "Content-Type" in raw_metadata:
+                        headers["Content-Type"] = raw_metadata["Content-Type"]
+
+                    log.debug("Tika extracted text: %s", text)
+
+                    return [Document(page_content=text, metadata=headers)]
+                else:
+                    raise Exception(f"Error calling Tika: {r.reason}")
+
 
 class DoclingLoader:
     def __init__(self, url, api_key=None, file_path=None, mime_type=None, params=None):
@@ -183,6 +224,54 @@ class DoclingLoader:
                     error_msg += f" - {r.text}"
             raise Exception(f"Error calling Docling: {error_msg}")
 
+    async def aload(self) -> list[Document]:
+        """Async version of load() using aiohttp and aiofiles."""
+        async with aiofiles.open(self.file_path, "rb") as f:
+            file_content = await f.read()
+
+        headers = {}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        # Prepare multipart form data
+        form_data = aiohttp.FormData()
+        form_data.add_field(
+            'files',
+            file_content,
+            filename=self.file_path,
+            content_type=self.mime_type or "application/octet-stream"
+        )
+        form_data.add_field('image_export_mode', 'placeholder')
+        for key, value in self.params.items():
+            form_data.add_field(key, str(value))
+
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                f"{self.url}/v1/convert/file",
+                data=form_data,
+                headers=headers,
+            ) as r:
+                if r.ok:
+                    result = await r.json()
+                    document_data = result.get("document", {})
+                    text = document_data.get("md_content", "<No text content found>")
+
+                    metadata = {"Content-Type": self.mime_type} if self.mime_type else {}
+
+                    log.debug("Docling extracted text: %s", text)
+                    return [Document(page_content=text, metadata=metadata)]
+                else:
+                    error_msg = f"Error calling Docling API: {r.reason}"
+                    response_text = await r.text()
+                    if response_text:
+                        try:
+                            error_data = await r.json()
+                            if "detail" in error_data:
+                                error_msg += f" - {error_data['detail']}"
+                        except Exception:
+                            error_msg += f" - {response_text}"
+                    raise Exception(f"Error calling Docling: {error_msg}")
+
 
 class Loader:
     def __init__(self, engine: str = "", **kwargs):
@@ -195,6 +284,38 @@ class Loader:
     ) -> list[Document]:
         loader = self._get_loader(filename, file_content_type, file_path)
         docs = loader.load()
+
+        return [
+            Document(
+                page_content=ftfy.fix_text(doc.page_content), metadata=doc.metadata
+            )
+            for doc in docs
+        ]
+
+    async def aload(
+        self, filename: str, file_content_type: str, file_path: str
+    ) -> list[Document]:
+        """
+        Async version of load() that uses async loaders when available,
+        or runs sync loaders in a thread pool to avoid blocking.
+        """
+
+        log.info(f"🔍 Loader.aload() - filename={filename}")
+        loader = self._get_loader(filename, file_content_type, file_path)
+
+        log.info(f"🔍 Loader específico: {type(loader).__name__}")
+        # Check if the loader has an async method (aload or load_async)
+
+        if hasattr(loader, 'aload') and callable(getattr(loader, 'aload')):
+            docs = await loader.aload()
+        elif hasattr(loader, 'load_async') and callable(getattr(loader, 'load_async')):
+            # Support for loaders that use load_async convention (e.g., MistralLoader)
+            docs = await loader.load_async()
+        else:
+            # Run sync loader in thread pool to avoid blocking the event loop
+            
+            log.info(f"🔍 Executando loader.load() em thread - type: {type(loader)}")
+            docs = await asyncio.to_thread(loader.load)
 
         return [
             Document(

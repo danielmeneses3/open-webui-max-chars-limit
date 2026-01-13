@@ -10,18 +10,39 @@ export default defineConfig({
 			targets: [
 				{
 					src: 'node_modules/onnxruntime-web/dist/*.jsep.*',
-
 					dest: 'wasm'
 				}
 			]
 		})
 	],
+	resolve: {
+		alias: {
+			'mermaid': 'mermaid/dist/mermaid.esm.mjs'
+		}
+	},
+	optimizeDeps: {
+		exclude: ['pdfjs-dist', 'y-prosemirror', 'y-protocols'],
+		esbuildOptions: {
+			target: 'esnext'
+		}
+	},
+	ssr: {
+		noExternal: ['mermaid']
+	},
 	define: {
 		APP_VERSION: JSON.stringify(process.env.npm_package_version),
 		APP_BUILD_HASH: JSON.stringify(process.env.APP_BUILD_HASH || 'dev-build')
 	},
 	build: {
-		sourcemap: true
+		sourcemap: true,
+		commonjsOptions: {
+			include: [/node_modules/]
+		}
+	},
+	server: {
+		fs: {
+			strict: false
+		}
 	},
 	worker: {
 		format: 'es'

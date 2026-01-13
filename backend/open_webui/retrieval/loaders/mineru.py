@@ -1,6 +1,9 @@
 import os
 import time
+import asyncio
 import requests
+import aiohttp
+import aiofiles
 import logging
 import tempfile
 import zipfile
@@ -509,6 +512,455 @@ class MinerULoader:
                 status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Error extracting ZIP: {str(e)}",
             )
+
+        if not markdown_content:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail="Extracted markdown content is empty",
+            )
+
+        log.info(
+            f"Successfully extracted markdown content ({len(markdown_content)} characters)"
+        )
+        return markdown_content
+
+    async def aload(self) -> List[Document]:
+        """
+        Async version of load().
+        Routes to Cloud or Local API based on api_mode.
+        """
+        try:
+            if self.api_mode == "cloud":
+                return await self._aload_cloud_api()
+            else:
+                return await self._aload_local_api()
+        except Exception as e:
+            log.error(f"Error loading document with MinerU: {e}")
+            raise
+
+    async def _aload_local_api(self) -> List[Document]:
+        """
+        Async version of _load_local_api() using aiohttp and aiofiles.
+        """
+        log.info(f"Using MinerU Local API at {self.api_url}")
+
+        filename = os.path.basename(self.file_path)
+
+        # Build form data for Local API
+        form_data_dict = {
+            **self.params,
+            "return_md": "true",
+        }
+
+        # Page ranges (Local API uses start_page_id and end_page_id)
+        if self.page_ranges:
+            log.warning(
+                f"Page ranges '{self.page_ranges}' specified but Local API uses different format. "
+                "Consider using start_page_id/end_page_id parameters if needed."
+            )
+
+        try:
+            async with aiofiles.open(self.file_path, "rb") as f:
+                file_content = await f.read()
+
+            # Prepare multipart form data
+            form_data = aiohttp.FormData()
+            form_data.add_field(
+                'files',
+                file_content,
+                filename=filename,
+                content_type="application/octet-stream"
+            )
+            for key, value in form_data_dict.items():
+                form_data.add_field(key, str(value))
+
+            log.info(f"Sending file to MinerU Local API: {filename}")
+            log.debug(f"Local API parameters: {form_data_dict}")
+
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    f"{self.api_url}/file_parse",
+                    data=form_data,
+                    timeout=aiohttp.ClientTimeout(total=300),  # 5 minute timeout
+                ) as response:
+                    response.raise_for_status()
+                    result = await response.json()
+
+        except FileNotFoundError:
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND, detail=f"File not found: {self.file_path}"
+            )
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="MinerU Local API request timed out",
+            )
+        except aiohttp.ClientError as e:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail=f"MinerU Local API request failed: {e}",
+            )
+        except Exception as e:
+            raise HTTPException(
+                status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Error calling MinerU Local API: {str(e)}",
+            )
+
+        # Extract markdown content from response
+        if "results" not in result:
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY,
+                detail="MinerU Local API response missing 'results' field",
+            )
+
+        results = result["results"]
+        if not results:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail="MinerU returned empty results",
+            )
+
+        # Get the first (and typically only) result
+        file_result = list(results.values())[0]
+        markdown_content = file_result.get("md_content", "")
+
+        if not markdown_content:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail="MinerU returned empty markdown content",
+            )
+
+        log.info(f"Successfully parsed document with MinerU Local API: {filename}")
+
+        # Create metadata
+        metadata = {
+            "source": filename,
+            "api_mode": "local",
+            "backend": result.get("backend", "unknown"),
+            "version": result.get("version", "unknown"),
+        }
+
+        return [Document(page_content=markdown_content, metadata=metadata)]
+
+    async def _aload_cloud_api(self) -> List[Document]:
+        """
+        Async version of _load_cloud_api() using aiohttp.
+        """
+        log.info(f"Using MinerU Cloud API at {self.api_url}")
+
+        filename = os.path.basename(self.file_path)
+
+        # Step 1: Request presigned upload URL
+        batch_id, upload_url = await self._arequest_upload_url(filename)
+
+        # Step 2: Upload file to presigned URL
+        await self._aupload_to_presigned_url(upload_url)
+
+        # Step 3: Poll for results
+        result = await self._apoll_batch_status(batch_id, filename)
+
+        # Step 4: Download and extract markdown from ZIP
+        markdown_content = await self._adownload_and_extract_zip(
+            result["full_zip_url"], filename
+        )
+
+        log.info(f"Successfully parsed document with MinerU Cloud API: {filename}")
+
+        # Create metadata
+        metadata = {
+            "source": filename,
+            "api_mode": "cloud",
+            "batch_id": batch_id,
+        }
+
+        return [Document(page_content=markdown_content, metadata=metadata)]
+
+    async def _arequest_upload_url(self, filename: str) -> tuple:
+        """
+        Async version of _request_upload_url().
+        """
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+        # Build request body
+        request_body = {
+            **self.params,
+            "files": [
+                {
+                    "name": filename,
+                    "is_ocr": self.enable_ocr,
+                }
+            ],
+        }
+
+        # Add page ranges if specified
+        if self.page_ranges:
+            request_body["files"][0]["page_ranges"] = self.page_ranges
+
+        log.info(f"Requesting upload URL for: {filename}")
+        log.debug(f"Cloud API request body: {request_body}")
+
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    f"{self.api_url}/file-urls/batch",
+                    headers=headers,
+                    json=request_body,
+                    timeout=aiohttp.ClientTimeout(total=30),
+                ) as response:
+                    response.raise_for_status()
+                    result = await response.json()
+        except aiohttp.ClientError as e:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail=f"Failed to request upload URL: {e}",
+            )
+        except Exception as e:
+            raise HTTPException(
+                status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Error requesting upload URL: {str(e)}",
+            )
+
+        # Check for API error response
+        if result.get("code") != 0:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail=f"MinerU Cloud API error: {result.get('msg', 'Unknown error')}",
+            )
+
+        data = result.get("data", {})
+        batch_id = data.get("batch_id")
+        file_urls = data.get("file_urls", [])
+
+        if not batch_id or not file_urls:
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY,
+                detail="MinerU Cloud API response missing batch_id or file_urls",
+            )
+
+        upload_url = file_urls[0]
+        log.info(f"Received upload URL for batch: {batch_id}")
+
+        return batch_id, upload_url
+
+    async def _aupload_to_presigned_url(self, upload_url: str) -> None:
+        """
+        Async version of _upload_to_presigned_url().
+        """
+        log.info(f"Uploading file to presigned URL")
+
+        try:
+            async with aiofiles.open(self.file_path, "rb") as f:
+                file_content = await f.read()
+
+            async with aiohttp.ClientSession() as session:
+                async with session.put(
+                    upload_url,
+                    data=file_content,
+                    timeout=aiohttp.ClientTimeout(total=300),  # 5 minute timeout
+                ) as response:
+                    response.raise_for_status()
+        except FileNotFoundError:
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND, detail=f"File not found: {self.file_path}"
+            )
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="File upload to presigned URL timed out",
+            )
+        except aiohttp.ClientError as e:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail=f"Failed to upload file to presigned URL: {e}",
+            )
+        except Exception as e:
+            raise HTTPException(
+                status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Error uploading file: {str(e)}",
+            )
+
+        log.info("File uploaded successfully")
+
+    async def _apoll_batch_status(self, batch_id: str, filename: str) -> dict:
+        """
+        Async version of _poll_batch_status().
+        """
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+        }
+
+        max_iterations = 300  # 10 minutes max (2 seconds per iteration)
+        poll_interval = 2  # seconds
+
+        log.info(f"Polling batch status: {batch_id}")
+
+        async with aiohttp.ClientSession() as session:
+            for iteration in range(max_iterations):
+                try:
+                    async with session.get(
+                        f"{self.api_url}/extract-results/batch/{batch_id}",
+                        headers=headers,
+                        timeout=aiohttp.ClientTimeout(total=30),
+                    ) as response:
+                        response.raise_for_status()
+                        result = await response.json()
+                except aiohttp.ClientError as e:
+                    raise HTTPException(
+                        status.HTTP_400_BAD_REQUEST,
+                        detail=f"Failed to poll batch status: {e}",
+                    )
+                except Exception as e:
+                    raise HTTPException(
+                        status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail=f"Error polling batch status: {str(e)}",
+                    )
+
+                # Check for API error response
+                if result.get("code") != 0:
+                    raise HTTPException(
+                        status.HTTP_400_BAD_REQUEST,
+                        detail=f"MinerU Cloud API error: {result.get('msg', 'Unknown error')}",
+                    )
+
+                data = result.get("data", {})
+                extract_result = data.get("extract_result", [])
+
+                # Find our file in the batch results
+                file_result = None
+                for item in extract_result:
+                    if item.get("file_name") == filename:
+                        file_result = item
+                        break
+
+                if not file_result:
+                    raise HTTPException(
+                        status.HTTP_502_BAD_GATEWAY,
+                        detail=f"File {filename} not found in batch results",
+                    )
+
+                state = file_result.get("state")
+
+                if state == "done":
+                    log.info(f"Processing complete for {filename}")
+                    return file_result
+                elif state == "failed":
+                    error_msg = file_result.get("err_msg", "Unknown error")
+                    raise HTTPException(
+                        status.HTTP_400_BAD_REQUEST,
+                        detail=f"MinerU processing failed: {error_msg}",
+                    )
+                elif state in ["waiting-file", "pending", "running", "converting"]:
+                    # Still processing
+                    if iteration % 10 == 0:  # Log every 20 seconds
+                        log.info(
+                            f"Processing status: {state} (iteration {iteration + 1}/{max_iterations})"
+                        )
+                    await asyncio.sleep(poll_interval)
+                else:
+                    log.warning(f"Unknown state: {state}")
+                    await asyncio.sleep(poll_interval)
+
+        # Timeout
+        raise HTTPException(
+            status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="MinerU processing timed out after 10 minutes",
+        )
+
+    async def _adownload_and_extract_zip(self, zip_url: str, filename: str) -> str:
+        """
+        Async version of _download_and_extract_zip().
+        """
+        log.info(f"Downloading results from: {zip_url}")
+
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    zip_url,
+                    timeout=aiohttp.ClientTimeout(total=60),
+                ) as response:
+                    response.raise_for_status()
+                    zip_content = await response.read()
+        except aiohttp.ClientError as e:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail=f"Failed to download results ZIP: {e}",
+            )
+        except Exception as e:
+            raise HTTPException(
+                status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Error downloading results: {str(e)}",
+            )
+
+        # Save ZIP to temporary file and extract (run in thread to avoid blocking)
+        def extract_zip_sync(zip_content: bytes) -> str:
+            try:
+                with tempfile.NamedTemporaryFile(delete=False, suffix=".zip") as tmp_zip:
+                    tmp_zip.write(zip_content)
+                    tmp_zip_path = tmp_zip.name
+
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    # Extract ZIP
+                    with zipfile.ZipFile(tmp_zip_path, "r") as zip_ref:
+                        zip_ref.extractall(tmp_dir)
+
+                    # Find markdown file - search recursively for any .md file
+                    markdown_content = None
+
+                    # First, list all files in the ZIP for debugging
+                    all_files = []
+                    for root, dirs, files in os.walk(tmp_dir):
+                        for file in files:
+                            full_path = os.path.join(root, file)
+                            all_files.append(full_path)
+                            # Look for any .md file
+                            if file.endswith(".md"):
+                                log.info(f"Found markdown file at: {full_path}")
+                                try:
+                                    with open(full_path, "r", encoding="utf-8") as f:
+                                        markdown_content = f.read()
+                                    if markdown_content:  # Use the first non-empty markdown file
+                                        break
+                                except Exception as e:
+                                    log.warning(f"Failed to read {full_path}: {e}")
+                        if markdown_content:
+                            break
+
+                    if markdown_content is None:
+                        log.error(f"Available files in ZIP: {all_files}")
+                        # Try to provide more helpful error message
+                        md_files = [f for f in all_files if f.endswith(".md")]
+                        if md_files:
+                            error_msg = f"Found .md files but couldn't read them: {md_files}"
+                        else:
+                            error_msg = f"No .md files found in ZIP. Available files: {all_files}"
+                        raise HTTPException(
+                            status.HTTP_502_BAD_GATEWAY,
+                            detail=error_msg,
+                        )
+
+                # Clean up temporary ZIP file
+                os.unlink(tmp_zip_path)
+
+                return markdown_content
+
+            except zipfile.BadZipFile as e:
+                raise HTTPException(
+                    status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Invalid ZIP file received: {e}",
+                )
+            except HTTPException:
+                raise
+            except Exception as e:
+                raise HTTPException(
+                    status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Error extracting ZIP: {str(e)}",
+                )
+
+        # Run sync extraction in thread pool
+        markdown_content = await asyncio.to_thread(extract_zip_sync, zip_content)
 
         if not markdown_content:
             raise HTTPException(
